@@ -1,0 +1,26 @@
+{
+  "name": "job-portal-root",
+  "version": "1.0.0",
+  "description": "NextRole - Complete Enterprise Job Portal Website with Admin, Employer, and Candidate Dashboards",
+  "scripts": {
+    "dev": "concurrently -n \"SERVER,CLIENT\" -c \"cyan.bold,green.bold\" \"npm run start --prefix server\" \"npm run dev --prefix client\"",
+    "dev:watch": "concurrently -n \"SERVER,CLIENT\" -c \"cyan.bold,green.bold\" \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "start": "concurrently -n \"SERVER,CLIENT\" -c \"cyan.bold,green.bold\" \"npm run start --prefix server\" \"npm run dev --prefix client\"",
+    "server": "npm run start --prefix server",
+    "worker": "npm run dev --prefix worker",
+    "worker:d1": "npm run d1:init:local --prefix worker",
+    "client": "npm run dev --prefix client",
+    "dev:otp": "concurrently -n \"WORKER,CLIENT\" -c \"yellow.bold,green.bold\" \"npm run dev --prefix worker\" \"npm run dev --prefix client\"",
+    "build": "npm run build --prefix client",
+    "test": "npm test --prefix server",
+    "seed": "npm run prisma:seed --prefix server",
+    "db:push": "npm run prisma:push --prefix server",
+    "install:all": "npm install && npm install --prefix server && npm install --prefix client"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  },
+  "dependencies": {
+    "firebase": "^13.4.0"
+  }
+}

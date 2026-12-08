@@ -1,0 +1,562 @@
+// Prisma schema for Job Portal Website
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  EMPLOYER
+  SEEKER
+}
+
+enum VerificationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum JobStatus {
+  DRAFT
+  PENDING
+  ACTIVE
+  EXPIRED
+  REJECTED
+  FLAGGED
+}
+
+enum WorkplaceType {
+  REMOTE
+  HYBRID
+  ONSITE
+}
+
+enum EmploymentType {
+  FULL_TIME
+  PART_TIME
+  CONTRACT
+  INTERNSHIP
+  TEMPORARY
+}
+
+enum ApplicationMethod {
+  PORTAL
+  CONTACT
+}
+
+enum ApplicationStatus {
+  APPLIED
+  UNDER_REVIEW
+  SHORTLISTED
+  INTERVIEW_SCHEDULED
+  SELECTED
+  REJECTED
+  WITHDRAWN
+}
+
+enum PaymentStatus {
+  CREATED
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum AttendanceMethod {
+  MANUAL
+  FACE_VERIFICATION
+  PIN
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  HALF_DAY
+  ABSENT
+}
+
+model User {
+  id               Int              @id @default(autoincrement())
+  email            String           @unique
+  password         String
+  role             Role             @default(SEEKER)
+  fullName         String
+  phone            String?
+  isVerified       Boolean          @default(false)
+  isActive         Boolean          @default(true)
+  avatar           String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  seekerProfile    SeekerProfile?
+  employerProfile  EmployerProfile?
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+
+  @@map("users")
+}
+
+model SeekerProfile {
+  id                   Int                 @id @default(autoincrement())
+  userId               Int                 @unique
+  user                 User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  headline             String?
+  bio                  String?             @db.Text
+  location             String?
+  resumeUrl            String?
+  resumeFileName       String?
+  portfolioUrl         String?
+  preferredCategory    String?
+  preferredLocation    String?
+  expectedSalary       Int?
+  employmentPreference String?
+  experienceYears      Float?              @default(0)
+  profileCompletion    Int                 @default(20)
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  educations           Education[]
+  experiences          WorkExperience[]
+  skills               SeekerSkill[]
+  applications         JobApplication[]
+  savedJobs            SavedJob[]
+
+  @@map("seeker_profiles")
+}
+
+model Education {
+  id           Int           @id @default(autoincrement())
+  seekerId     Int
+  seeker       SeekerProfile @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  institution  String
+  degree       String
+  fieldOfStudy String?
+  startDate    String
+  endDate      String?
+  isCurrent    Boolean       @default(false)
+
+  @@map("educations")
+}
+
+model WorkExperience {
+  id          Int           @id @default(autoincrement())
+  seekerId    Int
+  seeker      SeekerProfile @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  company     String
+  position    String
+  location    String?
+  startDate   String
+  endDate     String?
+  isCurrent   Boolean       @default(false)
+  description String?       @db.Text
+
+  @@map("work_experiences")
+}
+
+model SeekerSkill {
+  id       Int           @id @default(autoincrement())
+  seekerId Int
+  seeker   SeekerProfile @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  name     String
+  level    String?       @default("Intermediate")
+
+  @@map("seeker_skills")
+}
+
+model EmployerProfile {
+  id                 Int                  @id @default(autoincrement())
+  userId             Int                  @unique
+  user               User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyName        String
+  businessEmail      String?
+  businessPhone      String?
+  website            String?
+  address            String?
+  city               String?
+  logo               String?
+  description        String?              @db.Text
+  industry           String?
+  companySize        String?
+  verificationStatus VerificationStatus   @default(PENDING)
+  verificationDocs   String?              @db.Text
+  verifiedAt         DateTime?
+  verificationNotes  String?              @db.Text
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  jobs               Job[]
+  employees          Employee[]
+  subscriptions      EmployerSubscription[]
+  paymentOrders      PaymentOrder[]
+
+  @@map("employer_profiles")
+}
+
+model JobCategory {
+  id          Int      @id @default(autoincrement())
+  name        String   @unique
+  slug        String   @unique
+  icon        String?  @default("bi-briefcase")
+  description String?
+  createdAt   DateTime @default(now())
+  jobs        Job[]
+
+  @@map("job_categories")
+}
+
+model Job {
+  id                Int                @id @default(autoincrement())
+  employerId        Int
+  employer          EmployerProfile    @relation(fields: [employerId], references: [id], onDelete: Cascade)
+  categoryId        Int
+  category          JobCategory        @relation(fields: [categoryId], references: [id])
+  title             String
+  companyName       String
+  description       String             @db.Text
+  responsibilities  String?            @db.Text
+  qualifications    String?            @db.Text
+  minSalary         Int?
+  maxSalary         Int?
+  salaryCurrency    String             @default("INR")
+  location          String
+  workplaceType     WorkplaceType      @default(ONSITE)
+  employmentType    EmploymentType     @default(FULL_TIME)
+  experienceMin     Int                @default(0)
+  experienceMax     Int?
+  openings          Int                @default(1)
+  deadline          DateTime?
+  contactEmail      String?
+  contactPhone      String?
+  applicationMethod ApplicationMethod  @default(PORTAL)
+  status            JobStatus          @default(PENDING)
+  isPaid            Boolean            @default(false)
+  isFeatured        Boolean            @default(false)
+  viewsCount        Int                @default(0)
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  screeningQuestions ScreeningQuestion[]
+  skills            JobSkill[]
+  applications      JobApplication[]
+  savedJobs         SavedJob[]
+  reports           JobReport[]
+
+  @@map("jobs")
+}
+
+model JobSkill {
+  id    Int    @id @default(autoincrement())
+  jobId Int
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  name  String
+
+  @@map("job_skills")
+}
+
+model ScreeningQuestion {
+  id           Int                 @id @default(autoincrement())
+  jobId        Int
+  job          Job                 @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  question     String
+  questionType String              @default("text")
+  isRequired   Boolean             @default(true)
+  options      String?             @db.Text // JSON array for choice questions
+
+  answers      ApplicationAnswer[]
+
+  @@map("screening_questions")
+}
+
+model JobApplication {
+  id            Int                      @id @default(autoincrement())
+  jobId         Int
+  job           Job                      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  seekerId      Int
+  seeker        SeekerProfile            @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  status        ApplicationStatus        @default(APPLIED)
+  resumeUrl     String
+  coverLetter   String?                  @db.Text
+  hiringNotes   String?                  @db.Text
+  createdAt     DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+
+  answers       ApplicationAnswer[]
+  statusHistory ApplicationStatusHistory[]
+  interviews    Interview[]
+
+  @@unique([jobId, seekerId])
+  @@map("job_applications")
+}
+
+model ApplicationAnswer {
+  id            Int               @id @default(autoincrement())
+  applicationId Int
+  application   JobApplication    @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  questionId    Int
+  question      ScreeningQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  questionText  String
+  answerText    String            @db.Text
+
+  @@map("application_answers")
+}
+
+model ApplicationStatusHistory {
+  id            Int               @id @default(autoincrement())
+  applicationId Int
+  application   JobApplication    @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  status        ApplicationStatus
+  changedBy     String
+  notes         String?
+  createdAt     DateTime          @default(now())
+
+  @@map("application_status_history")
+}
+
+model SavedJob {
+  id        Int           @id @default(autoincrement())
+  seekerId  Int
+  seeker    SeekerProfile @relation(fields: [seekerId], references: [id], onDelete: Cascade)
+  jobId     Int
+  job       Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  createdAt DateTime      @default(now())
+
+  @@unique([seekerId, jobId])
+  @@map("saved_jobs")
+}
+
+model Interview {
+  id              Int            @id @default(autoincrement())
+  applicationId   Int
+  application     JobApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  scheduledAt     DateTime
+  durationMinutes Int            @default(45)
+  locationOrLink  String
+  interviewType   String         @default("Online")
+  status          String         @default("SCHEDULED")
+  notes           String?        @db.Text
+  createdAt       DateTime       @default(now())
+
+  @@map("interviews")
+}
+
+model PricingPlan {
+  id               Int                    @id @default(autoincrement())
+  name             String
+  code             String                 @unique
+  price            Int                    // In INR
+  jobPostingLimit  Int
+  validityDays     Int
+  featuredJobs     Int                    @default(0)
+  features         String                 @db.Text // JSON array
+  isActive         Boolean                @default(true)
+  createdAt        DateTime               @default(now())
+
+  subscriptions    EmployerSubscription[]
+  paymentOrders    PaymentOrder[]
+
+  @@map("pricing_plans")
+}
+
+model EmployerSubscription {
+  id                      Int             @id @default(autoincrement())
+  employerId              Int
+  employer                EmployerProfile @relation(fields: [employerId], references: [id], onDelete: Cascade)
+  planId                  Int
+  plan                    PricingPlan     @relation(fields: [planId], references: [id])
+  creditsRemaining        Int
+  featuredCreditsRemaining Int            @default(0)
+  startDate               DateTime        @default(now())
+  endDate                 DateTime
+  isActive                Boolean         @default(true)
+  createdAt               DateTime        @default(now())
+
+  @@map("employer_subscriptions")
+}
+
+model PaymentOrder {
+  id             Int                 @id @default(autoincrement())
+  employerId     Int
+  employer       EmployerProfile     @relation(fields: [employerId], references: [id], onDelete: Cascade)
+  planId         Int
+  plan           PricingPlan         @relation(fields: [planId], references: [id])
+  orderId        String              @unique
+  amount         Int                 // in paise
+  currency       String              @default("INR")
+  receipt        String
+  status         PaymentStatus       @default(CREATED)
+  idempotencyKey String?             @unique
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  transaction    PaymentTransaction?
+
+  @@map("payment_orders")
+}
+
+model PaymentTransaction {
+  id             Int          @id @default(autoincrement())
+  paymentOrderId Int          @unique
+  order          PaymentOrder @relation(fields: [paymentOrderId], references: [id], onDelete: Cascade)
+  paymentId      String       @unique
+  signature      String?
+  amount         Int
+  method         String?      @default("card")
+  status         String       @default("SUCCESS")
+  invoiceNumber  String?
+  createdAt      DateTime     @default(now())
+
+  @@map("payment_transactions")
+}
+
+model Employee {
+  id                 Int                       @id @default(autoincrement())
+  employerId         Int
+  employer           EmployerProfile           @relation(fields: [employerId], references: [id], onDelete: Cascade)
+  employeeCode       String
+  fullName           String
+  email              String
+  department         String?
+  designation        String?
+  pin                String?                   // non-biometric alternative
+  faceEnrolled       Boolean                   @default(false)
+  faceEnrollmentDate DateTime?
+  faceConsentGiven   Boolean                   @default(false)
+  isActive           Boolean                   @default(true)
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
+
+  attendanceRecords  AttendanceRecord[]
+  faceSessions       FaceVerificationSession[]
+
+  @@unique([employerId, employeeCode])
+  @@map("employees")
+}
+
+model AttendanceRecord {
+  id            Int                    @id @default(autoincrement())
+  employeeId    Int
+  employee      Employee               @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date          DateTime               @db.Date
+  checkInTime   DateTime?
+  checkOutTime  DateTime?
+  method        AttendanceMethod       @default(MANUAL)
+  status        AttendanceStatus       @default(PRESENT)
+  recordedBy    String                 @default("Employer")
+  notes         String?
+  verified      Boolean                @default(true)
+  livenessScore Float?
+  createdAt     DateTime               @default(now())
+  updatedAt     DateTime               @updatedAt
+
+  corrections   AttendanceCorrection[]
+
+  @@unique([employeeId, date])
+  @@map("attendance_records")
+}
+
+model AttendanceCorrection {
+  id                 Int              @id @default(autoincrement())
+  attendanceRecordId Int
+  attendanceRecord   AttendanceRecord @relation(fields: [attendanceRecordId], references: [id], onDelete: Cascade)
+  requestedBy        String
+  originalCheckIn    DateTime?
+  originalCheckOut   DateTime?
+  correctedCheckIn   DateTime?
+  correctedCheckOut  DateTime?
+  reason             String           @db.Text
+  status             String           @default("APPROVED")
+  createdAt          DateTime         @default(now())
+
+  @@map("attendance_corrections")
+}
+
+model FaceVerificationSession {
+  id              Int      @id @default(autoincrement())
+  employeeId      Int
+  employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  action          String   // ENROLLMENT, PUNCH_IN, PUNCH_OUT
+  outcome         String   // SUCCESS, FAILED_NO_MATCH, FAILED_NO_LIVENESS, ERROR
+  livenessScore   Float?
+  confidenceScore Float?
+  providerUsed    String   @default("ServerSide-BiometricService")
+  deviceInfo      String?
+  ipAddress       String?
+  createdAt       DateTime @default(now())
+
+  @@map("face_verification_sessions")
+}
+
+model Notification {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  message   String   @db.Text
+  type      String   @default("SYSTEM")
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@map("notifications")
+}
+
+model JobReport {
+  id                Int      @id @default(autoincrement())
+  jobId             Int
+  job               Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  reportedByUserId  Int
+  reason            String
+  details           String?  @db.Text
+  status            String   @default("PENDING")
+  createdAt         DateTime @default(now())
+
+  @@map("job_reports")
+}
+
+model HomepageContent {
+  id        Int      @id @default(autoincrement())
+  key       String   @unique
+  value     String   @db.Text
+  updatedAt DateTime @updatedAt
+
+  @@map("homepage_contents")
+}
+
+model CarouselSlide {
+  id         Int      @id @default(autoincrement())
+  title      String
+  subtitle   String?
+  imageUrl   String
+  ctaText    String?  @default("Explore Jobs")
+  ctaLink    String?  @default("/jobs")
+  orderIndex Int      @default(0)
+  isActive   Boolean  @default(true)
+
+  @@map("carousel_slides")
+}
+
+model AuditLog {
+  id         Int      @id @default(autoincrement())
+  userId     Int?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String?
+  details    String?  @db.Text
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@map("audit_logs")
+}
+
+model SystemSetting {
+  id          Int      @id @default(autoincrement())
+  key         String   @unique
+  value       String   @db.Text
+  description String?
+
+  @@map("system_settings")
+}

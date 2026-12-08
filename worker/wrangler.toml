@@ -1,0 +1,17 @@
+name = "nexthire-email-otp-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "jobportal-1c807"
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+BREVO_SENDER_NAME = "NextHire Team"
+BREVO_SENDER_EMAIL = "noreply@nexthire.local"
+
+# Create your free D1 database via:
+# npx wrangler d1 create nexthire_otp_db
+# Then paste the generated database_id below before deploying.
+[[d1_databases]]
+binding = "DB"
+database_name = "nexthire_otp_db"
+database_id = "00000000-0000-0000-0000-000000000000"

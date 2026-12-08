@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+client/node_modules/
+server/node_modules/
+worker/node_modules/
+
+# Production builds & caches
+dist/
+dist-ssr/
+client/dist/
+.wrangler/
+worker/.wrangler/
+
+# Environment variables & local secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.local
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+server/.env
+client/.env.local
+worker/.dev.vars
+
+# Firebase & Service Account credentials
+*firebase-adminsdk*.json
+*service-account*.json
+*serviceAccount*.json
+
+# Logs & OS files
+logs/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+# Local Wrangler Secrets Template (copy to worker/.dev.vars for local testing)
+# NEVER commit .dev.vars and NEVER put these values in client/.env.local
+# In production, set these via: npx wrangler secret put <KEY>
+
+BREVO_API_KEY="your_brevo_v3_api_key"
+BREVO_SENDER_EMAIL="your_verified_brevo_sender@example.com"
+BREVO_SENDER_NAME="NextHire Team"
+
+OTP_HMAC_SECRET="replace_with_64_char_random_hex_secret"
+
+FIREBASE_PROJECT_ID="jobportal-1c807"
+FIREBASE_CLIENT_EMAIL="firebase-auth-otp-worker@jobportal-1c807.iam.gserviceaccount.com"
+FIREBASE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"

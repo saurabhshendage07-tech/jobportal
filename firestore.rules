@@ -1,0 +1,132 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN'
+        )
+      );
+    }
+
+    function isVerifiedOrAdmin() {
+      return isAdmin() || isVerifiedUser();
+    }
+
+    // Core User & Role Collections (Verified Email & Strict Role Enforcement)
+    match /users/{userId} {
+      allow read: if isAdmin() || (isVerifiedUser() && request.auth.uid == userId);
+      // Users can ONLY create verified SEEKER or EMPLOYER accounts for their own UID, never ADMIN
+      allow create: if isVerifiedUser() &&
+        request.auth.uid == userId &&
+        request.resource.data.role in ['SEEKER', 'EMPLOYER'] &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.emailVerified == true;
+      // Users can update their own non-role fields, never escalate role to ADMIN
+      allow update: if isAdmin() || (
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.role in ['SEEKER', 'EMPLOYER']
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Admin collection is strictly locked against self-promotion
+    match /admins/{adminId} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == adminId);
+      allow write: if isAdmin();
+    }
+
+    match /posters/{posterId} {
+      allow read: if true;
+      allow create: if isVerifiedUser() && request.auth.uid == posterId;
+      allow update: if isAdmin() || (
+        isVerifiedUser() && (
+          request.auth.uid == posterId ||
+          resource.data.userId == request.auth.uid
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /seekers/{seekerId} {
+      allow read: if isVerifiedOrAdmin();
+      allow create: if isVerifiedUser() && request.auth.uid == seekerId;
+      allow update: if isAdmin() || (
+        isVerifiedUser() && (
+          request.auth.uid == seekerId ||
+          resource.data.userId == request.auth.uid
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Public Catalog, Categories, Plans & CMS Collections
+    match /jobs/{jobId} {
+      allow read: if true;
+      allow create: if isVerifiedOrAdmin();
+      allow update, delete: if isAdmin() || (
+        isVerifiedUser() && resource.data.employerId == request.auth.uid
+      );
+    }
+
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow create, update: if isVerifiedOrAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /cms/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /plans/{planId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Applications, Workforce, Attendance, Billing & Moderation (Verified Users & Admin Only)
+    match /applications/{applicationId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /interviews/{interviewId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /savedJobs/{docId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /employees/{employeeId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /attendanceRecords/{recordId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /payments/{paymentId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /reports/{reportId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+    match /notifications/{notifId} {
+      allow read, write: if isVerifiedOrAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "nexthire-email-otp-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker + D1 + Brevo 6-digit Email OTP backend for NextHire (Free Plan)",
+  "scripts": {
+    "dev": "npx --yes wrangler dev --port 8787",
+    "d1:init:local": "npx --yes wrangler d1 execute nexthire_otp_db --local --file=./schema.sql",
+    "d1:tables:local": "npx --yes wrangler d1 execute nexthire_otp_db --local --command=\"SELECT name FROM sqlite_master WHERE type='table'\"",
+    "test": "node tests/worker.test.mjs",
+    "bench": "node tests/bench-cpu.mjs"
+  }
+}
