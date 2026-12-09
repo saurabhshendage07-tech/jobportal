@@ -144,9 +144,6 @@ const Navbar = () => {
                 <Link to="/login" className="btn btn-outline-navy btn-sm px-3 text-nowrap" onClick={() => setNavOpen(false)}>
                   Sign In
                 </Link>
-                <Link to="/register" className="btn btn-navy btn-sm px-3 text-nowrap" onClick={() => setNavOpen(false)}>
-                  Register
-                </Link>
                 <Link
                   to="/register?role=EMPLOYER&redirect=%2Femployer%2Fpost-job"
                   className="btn btn-accent btn-sm px-3 text-nowrap d-none d-xl-inline-block"
