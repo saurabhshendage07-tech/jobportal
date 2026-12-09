@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useSearchParams, Link } from 'react-router-dom';
+import { useSearchParams, Link, Navigate, useLocation } from 'react-router-dom';
 import Navbar from '../../components/common/Navbar';
 import Footer from '../../components/common/Footer';
 import api from '../../services/api';
@@ -9,6 +9,7 @@ import { DEFAULT_CATEGORIES } from '../../data/defaultShowcaseData';
 
 const Jobs = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const routerLocation = useLocation();
   const { isAuthenticated, isSeeker, loading: authLoading } = useAuth();
   const { success, error } = useToast();
 
@@ -171,28 +172,10 @@ const Jobs = () => {
       </section>
 
       {!authLoading && !isAuthenticated ? (
-        <div className="container py-5 flex-grow-1 d-flex align-items-center justify-content-center">
-          <div className="card p-5 border-0 shadow-sm text-center" style={{ maxWidth: '540px', borderRadius: '20px' }}>
-            <div
-              className="mx-auto mb-3 d-flex align-items-center justify-content-center rounded-circle"
-              style={{ width: '64px', height: '64px', backgroundColor: 'var(--accent-light)', color: 'var(--accent-blue)' }}
-            >
-              <i className="bi bi-person-lock fs-2"></i>
-            </div>
-            <h4 className="fw-bold mb-2">Seeker Login Required</h4>
-            <p className="text-muted small mb-4">
-              Posted job openings are not shown on public pages. Please sign in with your Seeker account to view all posted jobs directly inside your Seeker profile.
-            </p>
-            <div className="d-flex flex-wrap justify-content-center gap-2">
-              <Link to="/login?redirect=/seeker/jobs" className="btn btn-navy px-4">
-                <i className="bi bi-box-arrow-in-right me-1"></i>Sign In as Seeker
-              </Link>
-              <Link to="/register" className="btn btn-outline-navy px-4">
-                Register as Seeker
-              </Link>
-            </div>
-          </div>
-        </div>
+        <Navigate
+          to={`/register?role=SEEKER&redirect=${encodeURIComponent(`${routerLocation.pathname}${routerLocation.search}`)}`}
+          replace
+        />
       ) : (
         <>
           {/* Main Content: Sidebar Filters & Results */}

@@ -17,7 +17,12 @@ const ProtectedRoute = ({ children, allowedRoles }) => {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to={`/login?redirect=${encodeURIComponent(location.pathname)}`} replace />;
+    const redirectTarget = encodeURIComponent(`${location.pathname}${location.search}`);
+    if (allowedRoles?.length === 1 && allowedRoles[0] === 'ADMIN') {
+      return <Navigate to={`/login?mode=admin&redirect=${redirectTarget}`} replace />;
+    }
+    const targetRole = allowedRoles?.includes('EMPLOYER') ? 'EMPLOYER' : 'SEEKER';
+    return <Navigate to={`/register?role=${targetRole}&redirect=${redirectTarget}`} replace />;
   }
 
   if (user.role !== 'ADMIN' && !user.emailVerified) {

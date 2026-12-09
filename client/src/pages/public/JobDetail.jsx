@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link, useNavigate, Navigate } from 'react-router-dom';
 import Navbar from '../../components/common/Navbar';
 import Footer from '../../components/common/Footer';
 import ScreeningModal from '../../components/common/ScreeningModal';
@@ -126,27 +126,10 @@ const JobDetail = () => {
 
   if (!authLoading && !isAuthenticated) {
     return (
-      <div className="d-flex flex-column min-vh-100">
-        <Navbar />
-        <div className="container py-5 text-center flex-grow-1 d-flex align-items-center justify-content-center">
-          <div className="card p-5 border-0 shadow-sm" style={{ maxWidth: '520px', borderRadius: '20px' }}>
-            <i className="bi bi-person-lock fs-1 text-primary mb-3 d-block"></i>
-            <h4 className="fw-bold mb-2">Sign In to View Job Details</h4>
-            <p className="text-muted small mb-4">
-              Please sign in with your Seeker account to view full job specifications and apply.
-            </p>
-            <div className="d-flex flex-wrap justify-content-center gap-2">
-              <Link to={`/login?redirect=${encodeURIComponent(`/jobs/${id}`)}`} className="btn btn-navy px-4">
-                Sign In as Seeker
-              </Link>
-              <Link to="/register" className="btn btn-outline-navy px-4">
-                Create Account
-              </Link>
-            </div>
-          </div>
-        </div>
-        <Footer />
-      </div>
+      <Navigate
+        to={`/register?role=SEEKER&redirect=${encodeURIComponent(`/jobs/${id}`)}`}
+        replace
+      />
     );
   }
 

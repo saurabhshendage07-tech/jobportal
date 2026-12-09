@@ -41,6 +41,8 @@ const Register = () => {
   const { beginRegistration, sendOtp, verifyOtp, register } = useAuth();
   const { success, error, info } = useToast();
   const navigate = useNavigate();
+  const rawRedirect = searchParams.get('redirect');
+  const safeRedirect = rawRedirect && rawRedirect.startsWith('/') ? rawRedirect : null;
 
   useEffect(() => {
     const paramRole = searchParams.get('role') || searchParams.get('type');
@@ -112,7 +114,7 @@ const Register = () => {
           companySize: role === 'EMPLOYER' ? companySize : undefined,
         });
         success(`Welcome to NextHire, ${user.fullName}!`);
-        navigate(user.role === 'EMPLOYER' ? '/employer' : '/seeker');
+        navigate(safeRedirect || (user.role === 'EMPLOYER' ? '/employer' : '/seeker'));
         return;
       }
 
@@ -188,7 +190,7 @@ const Register = () => {
       });
 
       success(`Email verified! Welcome to NextHire, ${user.fullName}.`);
-      navigate(user.role === 'EMPLOYER' ? '/employer' : '/seeker');
+      navigate(safeRedirect || (user.role === 'EMPLOYER' ? '/employer' : '/seeker'));
     } catch (err) {
       const msg = err.data?.message || err.message || 'OTP verification failed.';
       setStatusBanner({ type: 'danger', text: msg });
@@ -482,7 +484,10 @@ const Register = () => {
 
             <div className="text-center text-muted small">
               Already have an account?{' '}
-              <Link to="/login" className="fw-bold text-primary">
+              <Link
+                to={safeRedirect ? `/login?redirect=${encodeURIComponent(safeRedirect)}` : '/login'}
+                className="fw-bold text-primary"
+              >
                 Sign In
               </Link>
             </div>

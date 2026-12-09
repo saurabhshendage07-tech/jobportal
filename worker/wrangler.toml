@@ -4,9 +4,8 @@ compatibility_date = "2026-01-01"
 
 [vars]
 FIREBASE_PROJECT_ID = "jobportal-1c807"
-ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173,https://jobportal-hazel-xi.vercel.app,https://jobportal-sourabh-3b6f.vercel.app,https://nexthire-jobs.netlify.app"
 BREVO_SENDER_NAME = "NextHire Team"
-BREVO_SENDER_EMAIL = "noreply@nexthire.local"
 
 # Create your free D1 database via:
 # npx wrangler d1 create nexthire_otp_db
@@ -14,4 +13,4 @@ BREVO_SENDER_EMAIL = "noreply@nexthire.local"
 [[d1_databases]]
 binding = "DB"
 database_name = "nexthire_otp_db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "ca2b9937-96d1-415e-8383-ec78e2103fdd"

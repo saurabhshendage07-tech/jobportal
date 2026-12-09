@@ -16,7 +16,7 @@ const TRENDING_TAGS = ['React.js', 'Node.js', 'Python AI', 'UI/UX Design', 'Remo
 
 const Home = () => {
   const navigate = useNavigate();
-  const { isAuthenticated, isSeeker } = useAuth();
+  const { isAuthenticated } = useAuth();
 
   // Search Form State
   const [keyword, setKeyword] = useState('');
@@ -171,10 +171,16 @@ const Home = () => {
 
               {/* Action Buttons */}
               <div className="d-flex flex-wrap gap-3 justify-content-center justify-content-lg-start mb-4">
-                <Link to="/jobs" className="btn btn-accent px-4 py-2">
+                <Link
+                  to={isAuthenticated ? '/jobs' : '/register?role=SEEKER&redirect=%2Fseeker%2Fjobs'}
+                  className="btn btn-accent px-4 py-2"
+                >
                   <i className="bi bi-briefcase me-2"></i>Browse Active Jobs
                 </Link>
-                <Link to="/employer/post-job" className="btn btn-outline-light px-4 py-2">
+                <Link
+                  to={isAuthenticated ? '/employer/post-job' : '/register?role=EMPLOYER&redirect=%2Femployer%2Fpost-job'}
+                  className="btn btn-outline-light px-4 py-2"
+                >
                   <i className="bi bi-building me-2"></i>Post a Vacancy
                 </Link>
               </div>
@@ -419,58 +425,8 @@ const Home = () => {
         </div>
       </section>
 
-      {/* Seeker-Only Job Access Section (Posted Jobs Hidden on Public Landing Page) */}
-      <section className="py-5">
-        <div className="container">
-          <div className="card border-0 shadow-sm p-4 p-md-5 text-center bg-white" style={{ borderRadius: '20px' }}>
-            <div
-              className="mx-auto mb-3 d-flex align-items-center justify-content-center rounded-circle"
-              style={{ width: '64px', height: '64px', backgroundColor: 'var(--accent-light)', color: 'var(--accent-blue)' }}
-            >
-              <i className="bi bi-shield-lock-fill fs-2"></i>
-            </div>
-            <span className="text-primary fw-bold text-uppercase small mb-2 d-block">
-              Verified Candidate Access
-            </span>
-            <h2 className="fw-bold mb-2">
-              {isSeeker
-                ? 'Your Matched Job Openings Are Ready Inside Your Profile'
-                : 'Sign In as a Seeker to View Posted Job Openings'}
-            </h2>
-            <p className="text-muted mx-auto mb-4" style={{ maxWidth: '620px' }}>
-              To protect employer listings and deliver verified opportunities matched to your skills, posted job vacancies are displayed exclusively inside your Seeker profile after sign-in.
-            </p>
-            <div className="d-flex flex-wrap justify-content-center gap-3">
-              {isSeeker ? (
-                <>
-                  <Link to="/seeker/jobs" className="btn btn-navy px-4 py-2 fw-semibold">
-                    <i className="bi bi-briefcase me-2"></i>View Posted Jobs in Profile
-                  </Link>
-                  <Link to="/seeker" className="btn btn-outline-navy px-4 py-2 fw-semibold">
-                    <i className="bi bi-person-vcard me-2"></i>Open Seeker Dashboard
-                  </Link>
-                </>
-              ) : isAuthenticated ? (
-                <Link to="/jobs" className="btn btn-navy px-4 py-2 fw-semibold">
-                  <i className="bi bi-search me-2"></i>Open Job Directory
-                </Link>
-              ) : (
-                <>
-                  <Link to="/login?redirect=/seeker/jobs" className="btn btn-navy px-4 py-2 fw-semibold">
-                    <i className="bi bi-box-arrow-in-right me-2"></i>Sign In as Seeker
-                  </Link>
-                  <Link to="/register?role=SEEKER" className="btn btn-outline-navy px-4 py-2 fw-semibold">
-                    <i className="bi bi-person-plus me-2"></i>Create Seeker Account
-                  </Link>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      </section>
-
       {/* Featured Companies */}
-      <section className="py-5 bg-light">
+      <section className="py-5">
         <div className="container">
           <div className="text-center mb-5">
             <span className="text-primary fw-bold text-uppercase small">Top Workplaces</span>
@@ -514,7 +470,7 @@ const Home = () => {
       </section>
 
       {/* How It Works Section */}
-      <section className="py-5" id="how-it-works">
+      <section className="py-5 bg-light" id="how-it-works">
         <div className="container">
           <div className="text-center mb-5" style={{ maxWidth: '640px', margin: '0 auto' }}>
             <span className="text-primary fw-bold text-uppercase small">Simple & Intuitive</span>
