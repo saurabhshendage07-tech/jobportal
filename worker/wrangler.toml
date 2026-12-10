@@ -4,6 +4,7 @@ compatibility_date = "2026-01-01"
 
 [vars]
 FIREBASE_PROJECT_ID = "jobportal-1c807"
+FIREBASE_WEB_API_KEY = "AIzaSyC9p__P9LLpjxRpdWlNru6LETYFI-uVwXY"
 ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173,https://jobportal-hazel-xi.vercel.app,https://jobportal-sourabh-3b6f.vercel.app,https://nexthire-jobs.netlify.app"
 BREVO_SENDER_NAME = "NextHire Team"
 

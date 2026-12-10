@@ -134,10 +134,11 @@ export const lookupFirebaseUserByUid = async (
 };
 
 /**
- * Documented Firebase Admin REST v1 projects.accounts.update to set emailVerified = true for localId.
+ * Shared Firebase Admin REST v1 projects.accounts.update helper.
  */
-export const markFirebaseEmailVerified = async (
+const updateFirebaseAccount = async (
   uid,
+  patchFields,
   env,
   { fetchFn = fetch, nowMs = Date.now() } = {}
 ) => {
@@ -152,14 +153,14 @@ export const markFirebaseEmailVerified = async (
     },
     body: JSON.stringify({
       localId: uid,
-      emailVerified: true,
+      ...patchFields,
     }),
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.localId !== uid) {
     throw new Error(
-      `Identity Toolkit emailVerified update failed (HTTP ${res.status}): ${data?.error?.message || 'unknown error'}`
+      `Identity Toolkit account update failed (HTTP ${res.status}): ${data?.error?.message || 'unknown error'}`
     );
   }
 
@@ -168,6 +169,75 @@ export const markFirebaseEmailVerified = async (
     email: typeof data.email === 'string' ? data.email.trim().toLowerCase() : '',
     emailVerified: Boolean(data.emailVerified),
   };
+};
+
+/**
+ * Documented Firebase Admin REST v1 projects.accounts.update to set emailVerified = true for localId.
+ */
+export const markFirebaseEmailVerified = async (
+  uid,
+  env,
+  { fetchFn = fetch, nowMs = Date.now() } = {}
+) => updateFirebaseAccount(uid, { emailVerified: true }, env, { fetchFn, nowMs });
+
+/**
+ * Update a user's Firebase Auth password via Admin REST v1 projects.accounts.update.
+ */
+export const updateFirebaseUserPassword = async (
+  uid,
+  newPassword,
+  env,
+  { fetchFn = fetch, nowMs = Date.now() } = {}
+) =>
+  updateFirebaseAccount(uid, { password: newPassword, emailVerified: true }, env, {
+    fetchFn,
+    nowMs,
+  });
+
+/**
+ * Verify email + password credentials via Firebase Identity Toolkit signInWithPassword REST API.
+ */
+export const verifyFirebasePasswordWithRestApi = async (
+  email,
+  password,
+  apiKey,
+  { fetchFn = fetch } = {}
+) => {
+  if (!apiKey) {
+    throw new Error('FIREBASE_WEB_API_KEY is not configured on Worker.');
+  }
+  const url = `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`;
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email,
+      password,
+      returnSecureToken: false,
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) {
+    return { valid: true };
+  }
+
+  const errCode = data?.error?.message || '';
+  if (
+    errCode === 'INVALID_LOGIN_CREDENTIALS' ||
+    errCode === 'INVALID_PASSWORD' ||
+    errCode === 'EMAIL_NOT_FOUND'
+  ) {
+    return { valid: false, code: 'INVALID_CREDENTIALS' };
+  }
+  if (errCode === 'USER_DISABLED') {
+    return { valid: false, code: 'USER_DISABLED' };
+  }
+  if (errCode.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+    return { valid: false, code: 'TOO_MANY_ATTEMPTS' };
+  }
+
+  throw new Error(`Password verification failed (HTTP ${res.status}): ${errCode || 'unknown error'}`);
 };
 
 export const resetFirebaseAdminCacheForTesting = () => {

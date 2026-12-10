@@ -9,6 +9,7 @@ class MockD1Database {
   constructor() {
     this.emailOtps = new Map();
     this.mobileOtps = new Map();
+    this.mobileAccounts = new Map();
     this.rateLimits = new Map();
   }
 
@@ -28,6 +29,9 @@ class MockD1Database {
         const q = sql.replace(/\s+/g, ' ').trim();
         if (q.startsWith('SELECT count, window_reset_at FROM rate_limits')) {
           return db.rateLimits.get(this._params[0]) || null;
+        }
+        if (q.startsWith('SELECT phone, uid, email, updated_at FROM mobile_accounts')) {
+          return db.mobileAccounts.get(this._params[0]) || null;
         }
         if (q.startsWith('SELECT expires_at, resend_available_at FROM')) {
           const row = db._storeFor(q).get(this._params[0]);
@@ -49,6 +53,11 @@ class MockD1Database {
           const [bucketKey] = this._params;
           const row = db.rateLimits.get(bucketKey);
           if (row) row.count += 1;
+          return { success: true };
+        }
+        if (q.startsWith('INSERT INTO mobile_accounts')) {
+          const [phone, uid, email, updatedAt] = this._params;
+          db.mobileAccounts.set(phone, { phone, uid, email, updated_at: updatedAt });
           return { success: true };
         }
         if (q.startsWith('INSERT INTO email_otps') || q.startsWith('INSERT INTO mobile_otps')) {
@@ -152,6 +161,7 @@ async function runTests() {
 
   let currentNowMs = 1_796_640_000_000;
   let firebaseEmailVerifiedState = false;
+  let firebasePasswordState = 'Initial@123';
   let lastSentOtp = null;
   let lastMobileOtp = null;
   let lastDoveSmsUrl = null;
@@ -187,10 +197,26 @@ async function runTests() {
       assert.equal(body.idToken, undefined, 'Must never pass OAuth token in idToken field');
       assert.equal(body.localId, uid);
       assert.equal(body.emailVerified, true);
+      if (body.password) {
+        firebasePasswordState = body.password;
+      }
       lastAdminUpdateCall = body;
       firebaseEmailVerifiedState = true;
       return new Response(JSON.stringify({ localId: uid, email, emailVerified: true }), {
         status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword')) {
+      const body = JSON.parse(init.body);
+      if (body.email === email && body.password === firebasePasswordState) {
+        return new Response(JSON.stringify({ localId: uid, email }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'INVALID_LOGIN_CREDENTIALS' } }), {
+        status: 400,
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -221,6 +247,7 @@ async function runTests() {
   const env = {
     DB: db,
     FIREBASE_PROJECT_ID: projectId,
+    FIREBASE_WEB_API_KEY: 'test-web-api-key',
     FIREBASE_CLIENT_EMAIL: 'worker@jobportal-1c807.iam.gserviceaccount.com',
     FIREBASE_PRIVATE_KEY: serviceAccountPem,
     OTP_HMAC_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -415,7 +442,102 @@ async function runTests() {
   assert.equal(okMobileJson.mobileVerified, true);
   assert.equal(okMobileJson.mobile, mobile);
   assert.equal(db.mobileOtps.has(mobile), false);
-  console.log('PASS 7: Mobile SMS OTP sends via Dove-SMS, returns Wrong OTP on mismatch, and verifies');
+  assert.equal(db.mobileAccounts.get(mobile)?.email, email);
+  console.log('PASS 7: Mobile SMS OTP sends via Dove-SMS, returns Wrong OTP on mismatch, and links mobile account');
+
+  // 8. Mobile + Password login
+  const badLoginRes = await worker.fetch(
+    new Request('http://localhost:8787/api/auth/mobile-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, password: 'WrongPassword' }),
+    }),
+    env
+  );
+  assert.equal(badLoginRes.status, 401);
+  const badLoginJson = await badLoginRes.json();
+  assert.equal(badLoginJson.email, undefined, 'Must never leak email on wrong password');
+
+  const okLoginRes = await worker.fetch(
+    new Request('http://localhost:8787/api/auth/mobile-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, password: firebasePasswordState }),
+    }),
+    env
+  );
+  assert.equal(okLoginRes.status, 200);
+  assert.equal((await okLoginRes.json()).email, email);
+  console.log('PASS 8: Mobile + Password login verifies credentials securely');
+
+  // 9. Forgot Password via Mobile OTP -> Wrong OTP -> Verify -> Reset Password -> Login with New Password
+  const forgotSendRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/forgot-send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile }),
+    }),
+    env
+  );
+  assert.equal(forgotSendRes.status, 200);
+  const resetOtp = lastMobileOtp;
+
+  const badForgotVerifyRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/forgot-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, otp: resetOtp === '333333' ? '444444' : '333333' }),
+    }),
+    env
+  );
+  assert.equal(badForgotVerifyRes.status, 401);
+  assert.match((await badForgotVerifyRes.json()).message, /Wrong OTP/);
+
+  const okForgotVerifyRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/forgot-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, otp: resetOtp }),
+    }),
+    env
+  );
+  const okForgotVerifyJson = await okForgotVerifyRes.json();
+  assert.equal(okForgotVerifyRes.status, 200);
+  assert.ok(okForgotVerifyJson.resetToken);
+
+  const resetPwdRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/forgot-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, resetToken: okForgotVerifyJson.resetToken, newPassword: 'NewPass@456' }),
+    }),
+    env
+  );
+  assert.equal(resetPwdRes.status, 200);
+  assert.equal(firebasePasswordState, 'NewPass@456');
+
+  // Reusing single-use resetToken must fail
+  const replayResetRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/forgot-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, resetToken: okForgotVerifyJson.resetToken, newPassword: 'HackPass@789' }),
+    }),
+    env
+  );
+  assert.equal(replayResetRes.status, 400);
+
+  // Login succeeds with new password
+  const newLoginRes = await worker.fetch(
+    new Request('http://localhost:8787/api/auth/mobile-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, password: 'NewPass@456' }),
+    }),
+    env
+  );
+  assert.equal(newLoginRes.status, 200);
+  console.log('PASS 9: Forgot Password sends SMS OTP, verifies, updates password, and rejects token replay');
 
   console.log('ALL_WORKER_TESTS_PASSED');
 }

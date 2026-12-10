@@ -6,6 +6,10 @@ import {
   verifyEmailVerificationOtp,
   sendMobileVerificationOtp,
   verifyMobileVerificationOtp,
+  loginWithMobileAndPassword,
+  sendForgotPasswordMobileOtp,
+  verifyForgotPasswordMobileOtp,
+  resetPasswordWithMobileToken,
 } from '../services/firebaseApi';
 
 const AuthContext = createContext(null);
@@ -46,6 +50,19 @@ export const AuthProvider = ({ children }) => {
     }
     throw new Error(data.message || 'Login failed');
   };
+
+  const loginWithMobile = async (mobile, password, expectedRole = 'MEMBER') => {
+    const { email } = await loginWithMobileAndPassword(mobile, password);
+    return login(email, password, expectedRole);
+  };
+
+  const sendForgotPasswordOtp = async (mobile) => sendForgotPasswordMobileOtp(mobile);
+
+  const verifyForgotPasswordOtp = async (mobile, otpCode) =>
+    verifyForgotPasswordMobileOtp(mobile, otpCode);
+
+  const resetPasswordWithToken = async ({ mobile, resetToken, newPassword }) =>
+    resetPasswordWithMobileToken({ mobile, resetToken, newPassword });
 
   const beginRegistration = async (registrationData) => {
     return startEmailPasswordRegistration(registrationData);
@@ -106,6 +123,10 @@ export const AuthProvider = ({ children }) => {
         loading,
         unreadCount,
         login,
+        loginWithMobile,
+        sendForgotPasswordOtp,
+        verifyForgotPasswordOtp,
+        resetPasswordWithToken,
         beginRegistration,
         sendOtp,
         verifyOtp,

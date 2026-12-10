@@ -334,21 +334,14 @@ const mapFirebaseAuthError = (err) => {
   return createApiError(err?.status || 500, code ? `[${code}] ${rawMessage}` : rawMessage);
 };
 
-const callOtpWorker = async (workerPath, payload = {}) => {
-  ensureConfigured();
-  const fbUser = auth.currentUser;
-  if (!fbUser) {
-    throw createApiError(401, 'Please sign in or complete registration details first.');
-  }
-
-  const idToken = await fbUser.getIdToken();
+const postWorkerJson = async (workerPath, payload = {}, bearerToken = '') => {
   let res;
   try {
     res = await fetch(`${OTP_WORKER_URL}${workerPath}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
+        ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
       },
       body: JSON.stringify(payload),
     });
@@ -366,6 +359,17 @@ const callOtpWorker = async (workerPath, payload = {}) => {
     throw err;
   }
   return data;
+};
+
+const callOtpWorker = async (workerPath, payload = {}) => {
+  ensureConfigured();
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw createApiError(401, 'Please sign in or complete registration details first.');
+  }
+
+  const idToken = await fbUser.getIdToken();
+  return postWorkerJson(workerPath, payload, idToken);
 };
 
 const reloadVerifiedFirebaseUser = async (data = {}) => {
@@ -456,6 +460,60 @@ export const verifyMobileVerificationOtp = async (mobile, otpCode) => {
   });
 
   return reloadVerifiedFirebaseUser(data);
+};
+
+export const loginWithMobileAndPassword = async (mobile, password) => {
+  ensureConfigured();
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  if (!password) {
+    throw createApiError(400, 'Please enter your password.');
+  }
+  const data = await postWorkerJson('/api/auth/mobile-login', {
+    mobile: normalizedMobile,
+    password,
+  });
+  return data;
+};
+
+export const sendForgotPasswordMobileOtp = async (mobile) => {
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  return postWorkerJson('/api/otp/mobile/forgot-send', { mobile: normalizedMobile });
+};
+
+export const verifyForgotPasswordMobileOtp = async (mobile, otpCode) => {
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  const cleanOtp = String(otpCode || '').trim();
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    throw createApiError(400, 'Wrong OTP! Please enter a valid 6-digit OTP code.');
+  }
+  return postWorkerJson('/api/otp/mobile/forgot-verify', {
+    mobile: normalizedMobile,
+    otp: cleanOtp,
+  });
+};
+
+export const resetPasswordWithMobileToken = async ({ mobile, resetToken, newPassword }) => {
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  if (!newPassword || String(newPassword).length < 6) {
+    throw createApiError(400, 'New password must be at least 6 characters long.');
+  }
+  return postWorkerJson('/api/otp/mobile/forgot-reset', {
+    mobile: normalizedMobile,
+    resetToken,
+    newPassword,
+  });
 };
 
 export const startEmailPasswordRegistration = async ({
@@ -1329,6 +1387,11 @@ async function executeFirebaseRequest(endpoint, options = {}) {
       emailVerifiedAt: userData.emailVerifiedAt || nowIso,
     }).catch(() => {});
 
+    const existingPhone = normalizeIndianMobile(userData.mobile || userData.phone);
+    if (existingPhone) {
+      callOtpWorker('/api/auth/mobile-link', { mobile: existingPhone }).catch(() => {});
+    }
+
     const refreshedSnap = await getDoc(userRef);
     const refreshedData = refreshedSnap.exists() ? refreshedSnap.data() : userData;
 
@@ -1385,6 +1448,11 @@ async function executeFirebaseRequest(endpoint, options = {}) {
       emailVerified: true,
       emailVerifiedAt: userData.emailVerifiedAt || nowIso,
     }).catch(() => {});
+
+    const existingPhone = normalizeIndianMobile(userData.mobile || userData.phone);
+    if (existingPhone) {
+      callOtpWorker('/api/auth/mobile-link', { mobile: existingPhone }).catch(() => {});
+    }
 
     const canonicalId = userData.profileId || fbUser.uid;
     const profileCol = userData.role === 'EMPLOYER' ? 'posters' : 'seekers';

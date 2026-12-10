@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS mobile_otps (
 
 CREATE INDEX IF NOT EXISTS idx_mobile_otps_expires_at ON mobile_otps(expires_at);
 
+CREATE TABLE IF NOT EXISTS mobile_accounts (
+  phone TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  email TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mobile_accounts_uid ON mobile_accounts(uid);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

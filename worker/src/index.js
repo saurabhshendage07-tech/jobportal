@@ -1,12 +1,19 @@
-import { generateSixDigitOtp, hmacSha256Hex, verifyFirebaseIdToken } from './crypto.js';
-import { lookupFirebaseUserByUid, markFirebaseEmailVerified } from './firebaseAdmin.js';
+import { generateSixDigitOtp, hmacSha256Hex, timingSafeEqualHex, verifyFirebaseIdToken } from './crypto.js';
+import {
+  lookupFirebaseUserByUid,
+  markFirebaseEmailVerified,
+  updateFirebaseUserPassword,
+  verifyFirebasePasswordWithRestApi,
+} from './firebaseAdmin.js';
 import { sendOtpViaBrevo } from './brevo.js';
 import { normalizeIndianMobile, sendOtpViaDoveSms } from './doveSms.js';
 import {
   checkRateLimit,
   deleteOtpRecord,
+  getMobileAccountByPhone,
   getResendCooldownRemaining,
   saveOtpRecord,
+  upsertMobileAccount,
   verifyAndConsumeOtpRecord,
 } from './otpStore.js';
 
@@ -75,7 +82,7 @@ const parseJsonBody = async (request) => {
   }
 };
 
-const ROUTE_CONFIG = {
+const AUTH_OTP_ROUTES = {
   '/api/otp/send': { channel: 'EMAIL', action: 'SEND' },
   '/api/otp/verify': { channel: 'EMAIL', action: 'VERIFY' },
   '/api/otp/mobile/send': { channel: 'MOBILE', action: 'SEND' },
@@ -93,6 +100,440 @@ const rateLimitedResponse = (limitResult, corsHeaders) =>
     429,
     corsHeaders
   );
+
+const authenticateFirebaseUser = async (
+  request,
+  env,
+  { fetchFn, nowMs, jwkKeyOverride, corsHeaders }
+) => {
+  const idToken = extractBearerToken(request);
+  let tokenUser;
+  try {
+    tokenUser = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID, {
+      fetchFn,
+      nowMs,
+      jwkKeyOverride,
+    });
+  } catch (err) {
+    return {
+      errorResponse: jsonResponse(
+        { success: false, code: 'INVALID_AUTH_TOKEN', message: err.message || 'Unauthorized.' },
+        401,
+        corsHeaders
+      ),
+    };
+  }
+
+  let authUser;
+  try {
+    authUser = await lookupFirebaseUserByUid(tokenUser.uid, env, { fetchFn, nowMs });
+  } catch (err) {
+    return {
+      errorResponse: jsonResponse(
+        {
+          success: false,
+          code: 'FIREBASE_ADMIN_ERROR',
+          message: err.message || 'Unable to verify Firebase user profile.',
+        },
+        502,
+        corsHeaders
+      ),
+    };
+  }
+
+  if (authUser.disabled) {
+    return {
+      errorResponse: jsonResponse(
+        { success: false, code: 'ACCOUNT_DISABLED', message: 'This user account is disabled.' },
+        403,
+        corsHeaders
+      ),
+    };
+  }
+
+  return { authUser };
+};
+
+const requireValidMobile = (rawMobile, corsHeaders) => {
+  const mobile = normalizeIndianMobile(rawMobile);
+  if (!mobile) {
+    return {
+      errorResponse: jsonResponse(
+        {
+          success: false,
+          code: 'INVALID_MOBILE_NUMBER',
+          message: 'Please enter a valid 10-digit Indian mobile number.',
+        },
+        400,
+        corsHeaders
+      ),
+    };
+  }
+  return { mobile };
+};
+
+const handleMobileLogin = async (request, env, { fetchFn, nowMs, clientIp, corsHeaders }) => {
+  if (!env?.FIREBASE_WEB_API_KEY) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'WORKER_SECRETS_MISSING',
+        message: 'Mobile login backend missing FIREBASE_WEB_API_KEY configuration.',
+      },
+      500,
+      corsHeaders
+    );
+  }
+
+  const body = await parseJsonBody(request);
+  const { mobile, errorResponse } = requireValidMobile(body?.mobile, corsHeaders);
+  if (errorResponse) return errorResponse;
+
+  const password = String(body?.password || '');
+  if (!password) {
+    return jsonResponse(
+      { success: false, code: 'PASSWORD_REQUIRED', message: 'Password is required.' },
+      400,
+      corsHeaders
+    );
+  }
+
+  const ipLimit = await checkRateLimit(env.DB, `login:mobile:ip:${clientIp}`, 20, 15 * 60 * 1000, nowMs);
+  if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
+
+  const phoneLimit = await checkRateLimit(env.DB, `login:mobile:phone:${mobile}`, 10, 15 * 60 * 1000, nowMs);
+  if (!phoneLimit.allowed) return rateLimitedResponse(phoneLimit, corsHeaders);
+
+  const account = await getMobileAccountByPhone(env.DB, mobile);
+  if (!account) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'INVALID_CREDENTIALS',
+        message: 'No verified mobile login found or invalid password. Please check your number/password or register.',
+      },
+      401,
+      corsHeaders
+    );
+  }
+
+  let check;
+  try {
+    check = await verifyFirebasePasswordWithRestApi(account.email, password, env.FIREBASE_WEB_API_KEY, {
+      fetchFn,
+    });
+  } catch (err) {
+    return jsonResponse(
+      { success: false, code: 'FIREBASE_AUTH_ERROR', message: err.message || 'Unable to sign in.' },
+      502,
+      corsHeaders
+    );
+  }
+
+  if (!check.valid) {
+    if (check.code === 'USER_DISABLED') {
+      return jsonResponse(
+        { success: false, code: 'ACCOUNT_DISABLED', message: 'This user account is disabled.' },
+        403,
+        corsHeaders
+      );
+    }
+    if (check.code === 'TOO_MANY_ATTEMPTS') {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Too many failed login attempts. Please reset your password or try again later.',
+        },
+        429,
+        corsHeaders
+      );
+    }
+    return jsonResponse(
+      { success: false, code: 'INVALID_CREDENTIALS', message: 'Invalid mobile number or password.' },
+      401,
+      corsHeaders
+    );
+  }
+
+  return jsonResponse({ success: true, mobile, email: account.email }, 200, corsHeaders);
+};
+
+const handleForgotSend = async (request, env, { fetchFn, nowMs, clientIp, corsHeaders }) => {
+  const missing = getMissingSecrets(env, [...CORE_SECRETS, ...MOBILE_SECRETS]);
+  if (missing.length > 0) {
+    return jsonResponse(
+      { success: false, code: 'WORKER_SECRETS_MISSING', message: `Missing secrets (${missing.join(', ')}).` },
+      500,
+      corsHeaders
+    );
+  }
+
+  const body = await parseJsonBody(request);
+  const { mobile, errorResponse } = requireValidMobile(body?.mobile, corsHeaders);
+  if (errorResponse) return errorResponse;
+
+  const ipLimit = await checkRateLimit(env.DB, `forgot:ip:${clientIp}`, 10, 60 * 60 * 1000, nowMs);
+  if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
+
+  const phoneLimit = await checkRateLimit(env.DB, `forgot:phone:${mobile}`, 5, 60 * 60 * 1000, nowMs);
+  if (!phoneLimit.allowed) return rateLimitedResponse(phoneLimit, corsHeaders);
+
+  const account = await getMobileAccountByPhone(env.DB, mobile);
+  if (!account) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'ACCOUNT_NOT_FOUND',
+        message: 'No account is registered with this mobile number. Please create an account first.',
+      },
+      404,
+      corsHeaders
+    );
+  }
+
+  const storeKey = `reset:${mobile}`;
+  const cooldownSeconds = await getResendCooldownRemaining(env.DB, storeKey, nowMs, 'MOBILE');
+  if (cooldownSeconds > 0) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'RESEND_COOLDOWN',
+        retryAfterSeconds: cooldownSeconds,
+        message: `Please wait ${cooldownSeconds}s before requesting a new OTP.`,
+      },
+      429,
+      corsHeaders
+    );
+  }
+
+  const otp = generateSixDigitOtp();
+  const otpHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `reset:${account.uid}:${mobile}:${otp}`);
+  const timing = await saveOtpRecord(env.DB, {
+    key: storeKey,
+    target: 'MOBILE',
+    uid: account.uid,
+    otpHash,
+    nowMs,
+  });
+
+  try {
+    await sendOtpViaDoveSms({ mobile, otp, env, fetchFn });
+  } catch (err) {
+    await deleteOtpRecord(env.DB, storeKey, 'MOBILE').catch(() => {});
+    return jsonResponse(
+      {
+        success: false,
+        code: 'SMS_SEND_FAILED',
+        message: err.message || 'Could not send password reset SMS via Dove-SMS.',
+      },
+      502,
+      corsHeaders
+    );
+  }
+
+  return jsonResponse(
+    {
+      success: true,
+      mobile,
+      expiresInSeconds: timing.expiresInSeconds,
+      resendAfterSeconds: timing.resendAfterSeconds,
+      message: `A 6-digit password reset OTP has been sent to +91 ${mobile}.`,
+    },
+    200,
+    corsHeaders
+  );
+};
+
+const handleForgotVerify = async (request, env, { nowMs, clientIp, corsHeaders }) => {
+  const missing = getMissingSecrets(env, CORE_SECRETS);
+  if (missing.length > 0) {
+    return jsonResponse(
+      { success: false, code: 'WORKER_SECRETS_MISSING', message: `Missing secrets (${missing.join(', ')}).` },
+      500,
+      corsHeaders
+    );
+  }
+
+  const ipLimit = await checkRateLimit(env.DB, `forgot-verify:ip:${clientIp}`, 20, 15 * 60 * 1000, nowMs);
+  if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
+
+  const body = await parseJsonBody(request);
+  const { mobile, errorResponse } = requireValidMobile(body?.mobile, corsHeaders);
+  if (errorResponse) return errorResponse;
+
+  const cleanOtp = String(body?.otp || '').trim();
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    return jsonResponse(
+      { success: false, code: 'INVALID_OTP_FORMAT', message: 'Wrong OTP! Please enter a valid 6-digit OTP code.' },
+      400,
+      corsHeaders
+    );
+  }
+
+  const account = await getMobileAccountByPhone(env.DB, mobile);
+  if (!account) {
+    return jsonResponse(
+      { success: false, code: 'ACCOUNT_NOT_FOUND', message: 'No account found for this mobile number.' },
+      404,
+      corsHeaders
+    );
+  }
+
+  const candidateHash = await hmacSha256Hex(
+    env.OTP_HMAC_SECRET,
+    `reset:${account.uid}:${mobile}:${cleanOtp}`
+  );
+  const result = await verifyAndConsumeOtpRecord(env.DB, {
+    key: `reset:${mobile}`,
+    target: 'MOBILE',
+    uid: account.uid,
+    candidateHash,
+    nowMs,
+  });
+
+  if (!result.ok) {
+    return jsonResponse(
+      {
+        success: false,
+        code: result.code,
+        remainingAttempts: result.remainingAttempts,
+        message: result.message,
+      },
+      result.status,
+      corsHeaders
+    );
+  }
+
+  const expMs = nowMs + 5 * 60 * 1000;
+  const resetSig = await hmacSha256Hex(env.OTP_HMAC_SECRET, `reset-token:${account.uid}:${mobile}:${expMs}`);
+  await saveOtpRecord(env.DB, {
+    key: `token:${mobile}`,
+    target: 'MOBILE',
+    uid: account.uid,
+    otpHash: resetSig,
+    nowMs,
+  });
+
+  return jsonResponse(
+    {
+      success: true,
+      mobile,
+      resetToken: `${expMs}.${resetSig}`,
+      expiresInSeconds: 300,
+      message: 'OTP verified! Please enter your new password.',
+    },
+    200,
+    corsHeaders
+  );
+};
+
+const handleForgotReset = async (request, env, { fetchFn, nowMs, clientIp, corsHeaders }) => {
+  const missing = getMissingSecrets(env, CORE_SECRETS);
+  if (missing.length > 0) {
+    return jsonResponse(
+      { success: false, code: 'WORKER_SECRETS_MISSING', message: `Missing secrets (${missing.join(', ')}).` },
+      500,
+      corsHeaders
+    );
+  }
+
+  const ipLimit = await checkRateLimit(env.DB, `forgot-reset:ip:${clientIp}`, 15, 15 * 60 * 1000, nowMs);
+  if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
+
+  const body = await parseJsonBody(request);
+  const { mobile, errorResponse } = requireValidMobile(body?.mobile, corsHeaders);
+  if (errorResponse) return errorResponse;
+
+  const newPassword = String(body?.newPassword || '');
+  if (newPassword.length < 6) {
+    return jsonResponse(
+      { success: false, code: 'WEAK_PASSWORD', message: 'New password must be at least 6 characters long.' },
+      400,
+      corsHeaders
+    );
+  }
+
+  const rawToken = String(body?.resetToken || '').trim();
+  const [expStr, sigHex] = rawToken.split('.');
+  const expMs = Number(expStr);
+  if (!expStr || !sigHex || !Number.isFinite(expMs) || expMs <= nowMs) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'RESET_TOKEN_EXPIRED',
+        message: 'Password reset session expired. Please verify a new OTP.',
+      },
+      400,
+      corsHeaders
+    );
+  }
+
+  const account = await getMobileAccountByPhone(env.DB, mobile);
+  if (!account) {
+    return jsonResponse(
+      { success: false, code: 'ACCOUNT_NOT_FOUND', message: 'No account found for this mobile number.' },
+      404,
+      corsHeaders
+    );
+  }
+
+  const expectedSig = await hmacSha256Hex(
+    env.OTP_HMAC_SECRET,
+    `reset-token:${account.uid}:${mobile}:${expStr}`
+  );
+  if (!timingSafeEqualHex(sigHex, expectedSig)) {
+    return jsonResponse(
+      { success: false, code: 'INVALID_RESET_TOKEN', message: 'Invalid password reset token.' },
+      403,
+      corsHeaders
+    );
+  }
+
+  const tokenCheck = await verifyAndConsumeOtpRecord(env.DB, {
+    key: `token:${mobile}`,
+    target: 'MOBILE',
+    uid: account.uid,
+    candidateHash: expectedSig,
+    nowMs,
+  });
+
+  if (!tokenCheck.ok) {
+    return jsonResponse(
+      {
+        success: false,
+        code: tokenCheck.code,
+        message: 'Password reset session already used or expired. Please verify a new OTP.',
+      },
+      tokenCheck.status,
+      corsHeaders
+    );
+  }
+
+  try {
+    await updateFirebaseUserPassword(account.uid, newPassword, env, { fetchFn, nowMs });
+    return jsonResponse(
+      {
+        success: true,
+        mobile,
+        email: account.email,
+        message: 'Password reset successfully! Signing you in...',
+      },
+      200,
+      corsHeaders
+    );
+  } catch (err) {
+    return jsonResponse(
+      {
+        success: false,
+        code: 'FIREBASE_UPDATE_FAILED',
+        message: err.message || 'Could not update password.',
+      },
+      502,
+      corsHeaders
+    );
+  }
+};
 
 export const createWorkerApp = ({
   fetchFn = fetch,
@@ -117,12 +558,16 @@ export const createWorkerApp = ({
           service: 'nexthire-email-otp-worker',
           projectId: env?.FIREBASE_PROJECT_ID || null,
           ready: Boolean(env?.DB) && missingSecrets.length === 0,
-          mobileReady: Boolean(env?.DB) && missingMobileSecrets.length === 0 && getMissingSecrets(env, CORE_SECRETS).length === 0,
+          mobileReady:
+            Boolean(env?.DB) &&
+            missingMobileSecrets.length === 0 &&
+            getMissingSecrets(env, CORE_SECRETS).length === 0,
           checks: {
             d1Bound: Boolean(env?.DB),
             brevoConfigured: Boolean(env?.BREVO_API_KEY && env?.BREVO_SENDER_EMAIL),
             doveSmsConfigured: missingMobileSecrets.length === 0,
             hmacSecretConfigured: Boolean(env?.OTP_HMAC_SECRET),
+            firebaseWebKeyConfigured: Boolean(env?.FIREBASE_WEB_API_KEY),
             firebaseAdminConfigured: Boolean(
               env?.FIREBASE_PROJECT_ID && env?.FIREBASE_CLIENT_EMAIL && env?.FIREBASE_PRIVATE_KEY
             ),
@@ -144,7 +589,62 @@ export const createWorkerApp = ({
       );
     }
 
-    const route = request.method === 'POST' ? ROUTE_CONFIG[pathname] : null;
+    const nowMs = nowFn();
+    const clientIp = getClientIp(request);
+
+    if (request.method === 'POST') {
+      if (pathname === '/api/auth/mobile-login') {
+        return handleMobileLogin(request, env, { fetchFn, nowMs, clientIp, corsHeaders });
+      }
+      if (pathname === '/api/otp/mobile/forgot-send') {
+        return handleForgotSend(request, env, { fetchFn, nowMs, clientIp, corsHeaders });
+      }
+      if (pathname === '/api/otp/mobile/forgot-verify') {
+        return handleForgotVerify(request, env, { nowMs, clientIp, corsHeaders });
+      }
+      if (pathname === '/api/otp/mobile/forgot-reset') {
+        return handleForgotReset(request, env, { fetchFn, nowMs, clientIp, corsHeaders });
+      }
+      if (pathname === '/api/auth/mobile-link') {
+        const missing = getMissingSecrets(env, CORE_SECRETS);
+        if (missing.length > 0) {
+          return jsonResponse(
+            { success: false, code: 'WORKER_SECRETS_MISSING', message: `Missing secrets (${missing.join(', ')}).` },
+            500,
+            corsHeaders
+          );
+        }
+        const { authUser, errorResponse: authErr } = await authenticateFirebaseUser(request, env, {
+          fetchFn,
+          nowMs,
+          jwkKeyOverride,
+          corsHeaders,
+        });
+        if (authErr) return authErr;
+        if (!authUser.emailVerified || !authUser.email) {
+          return jsonResponse(
+            { success: false, code: 'UNVERIFIED_USER', message: 'Verified account required.' },
+            403,
+            corsHeaders
+          );
+        }
+        const body = await parseJsonBody(request);
+        const { mobile, errorResponse: mobErr } = requireValidMobile(body?.mobile, corsHeaders);
+        if (mobErr) return mobErr;
+        const existing = await getMobileAccountByPhone(env.DB, mobile);
+        if (existing && existing.uid !== authUser.uid) {
+          return jsonResponse(
+            { success: false, code: 'MOBILE_ALREADY_REGISTERED', message: 'Mobile number belongs to another account.' },
+            409,
+            corsHeaders
+          );
+        }
+        await upsertMobileAccount(env.DB, { phone: mobile, uid: authUser.uid, email: authUser.email, nowMs });
+        return jsonResponse({ success: true, mobile, uid: authUser.uid }, 200, corsHeaders);
+      }
+    }
+
+    const route = request.method === 'POST' ? AUTH_OTP_ROUTES[pathname] : null;
     if (!route) {
       return jsonResponse({ success: false, message: 'Not found.' }, 404, corsHeaders);
     }
@@ -167,66 +667,21 @@ export const createWorkerApp = ({
       );
     }
 
-    const nowMs = nowFn();
-    const clientIp = getClientIp(request);
-
-    // 1. Authenticate caller via Firebase ID token (cryptographic RS256 verification)
-    const idToken = extractBearerToken(request);
-    let tokenUser;
-    try {
-      tokenUser = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID, {
-        fetchFn,
-        nowMs,
-        jwkKeyOverride,
-      });
-    } catch (err) {
-      return jsonResponse(
-        { success: false, code: 'INVALID_AUTH_TOKEN', message: err.message || 'Unauthorized.' },
-        401,
-        corsHeaders
-      );
-    }
-
-    // 2. Authoritative Firebase Admin lookup
-    let authUser;
-    try {
-      authUser = await lookupFirebaseUserByUid(tokenUser.uid, env, { fetchFn, nowMs });
-    } catch (err) {
-      return jsonResponse(
-        {
-          success: false,
-          code: 'FIREBASE_ADMIN_ERROR',
-          message: err.message || 'Unable to verify Firebase user profile.',
-        },
-        502,
-        corsHeaders
-      );
-    }
-
-    if (authUser.disabled) {
-      return jsonResponse(
-        { success: false, code: 'ACCOUNT_DISABLED', message: 'This user account is disabled.' },
-        403,
-        corsHeaders
-      );
-    }
+    const { authUser, errorResponse: authErr } = await authenticateFirebaseUser(request, env, {
+      fetchFn,
+      nowMs,
+      jwkKeyOverride,
+      corsHeaders,
+    });
+    if (authErr) return authErr;
 
     const body = await parseJsonBody(request);
     let targetKey;
 
     if (isMobile) {
-      targetKey = normalizeIndianMobile(body?.mobile);
-      if (!targetKey) {
-        return jsonResponse(
-          {
-            success: false,
-            code: 'INVALID_MOBILE_NUMBER',
-            message: 'Please enter a valid 10-digit Indian mobile number.',
-          },
-          400,
-          corsHeaders
-        );
-      }
+      const { mobile, errorResponse: mobErr } = requireValidMobile(body?.mobile, corsHeaders);
+      if (mobErr) return mobErr;
+      targetKey = mobile;
     } else {
       if (!authUser.email) {
         return jsonResponse(
@@ -267,6 +722,21 @@ export const createWorkerApp = ({
     }
 
     if (route.action === 'SEND') {
+      if (isMobile) {
+        const existingMobile = await getMobileAccountByPhone(env.DB, targetKey);
+        if (existingMobile && existingMobile.uid !== authUser.uid) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'MOBILE_ALREADY_REGISTERED',
+              message: 'This mobile number is already registered. Please sign in or use Forgot Password.',
+            },
+            409,
+            corsHeaders
+          );
+        }
+      }
+
       const prefix = isMobile ? 'send:mobile' : 'send';
       const ipLimit = await checkRateLimit(env.DB, `${prefix}:ip:${clientIp}`, 10, 60 * 60 * 1000, nowMs);
       if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
@@ -371,7 +841,7 @@ export const createWorkerApp = ({
     const cleanOtp = String(body?.otp || '').trim();
     if (!/^\d{6}$/.test(cleanOtp)) {
       return jsonResponse(
-        { success: false, code: 'INVALID_OTP_FORMAT', message: 'Please enter a valid 6-digit OTP code.' },
+        { success: false, code: 'INVALID_OTP_FORMAT', message: 'Wrong OTP! Please enter a valid 6-digit OTP code.' },
         400,
         corsHeaders
       );
@@ -412,9 +882,16 @@ export const createWorkerApp = ({
       );
     }
 
-    // Mark Firebase Auth user verified so email_verified claim allows Firestore writes
     try {
       const updatedUser = await markFirebaseEmailVerified(authUser.uid, env, { fetchFn, nowMs });
+      if (isMobile && authUser.email) {
+        await upsertMobileAccount(env.DB, {
+          phone: targetKey,
+          uid: authUser.uid,
+          email: authUser.email,
+          nowMs,
+        });
+      }
       return jsonResponse(
         {
           success: true,

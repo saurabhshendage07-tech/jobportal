@@ -174,3 +174,23 @@ export const verifyAndConsumeOtpRecord = async (
   await deleteOtpRecord(db, recordKey, target);
   return { ok: true };
 };
+
+export const getMobileAccountByPhone = async (db, phone) =>
+  db
+    .prepare('SELECT phone, uid, email, updated_at FROM mobile_accounts WHERE phone = ?')
+    .bind(phone)
+    .first();
+
+export const upsertMobileAccount = async (db, { phone, uid, email, nowMs = Date.now() }) => {
+  await db
+    .prepare(
+      `INSERT INTO mobile_accounts (phone, uid, email, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(phone) DO UPDATE SET
+         uid = excluded.uid,
+         email = excluded.email,
+         updated_at = excluded.updated_at`
+    )
+    .bind(phone, uid, email, nowMs)
+    .run();
+};
