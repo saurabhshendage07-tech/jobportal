@@ -1,6 +1,7 @@
 import { generateSixDigitOtp, hmacSha256Hex, verifyFirebaseIdToken } from './crypto.js';
 import { lookupFirebaseUserByUid, markFirebaseEmailVerified } from './firebaseAdmin.js';
 import { sendOtpViaBrevo } from './brevo.js';
+import { normalizeIndianMobile, sendOtpViaDoveSms } from './doveSms.js';
 import {
   checkRateLimit,
   deleteOtpRecord,
@@ -33,17 +34,17 @@ const getCorsHeaders = (request, env) => {
   };
 };
 
-const getMissingWorkerSecrets = (env) => {
-  const required = [
-    'BREVO_API_KEY',
-    'BREVO_SENDER_EMAIL',
-    'OTP_HMAC_SECRET',
-    'FIREBASE_PROJECT_ID',
-    'FIREBASE_CLIENT_EMAIL',
-    'FIREBASE_PRIVATE_KEY',
-  ];
-  return required.filter((key) => !env?.[key] || !String(env[key]).trim());
-};
+const CORE_SECRETS = [
+  'OTP_HMAC_SECRET',
+  'FIREBASE_PROJECT_ID',
+  'FIREBASE_CLIENT_EMAIL',
+  'FIREBASE_PRIVATE_KEY',
+];
+const EMAIL_SECRETS = ['BREVO_API_KEY', 'BREVO_SENDER_EMAIL'];
+const MOBILE_SECRETS = ['DOVE_SMS_USER', 'DOVE_SMS_KEY', 'DOVE_SMS_SENDER_ID'];
+
+const getMissingSecrets = (env, keys) =>
+  keys.filter((key) => !env?.[key] || !String(env[key]).trim());
 
 const jsonResponse = (data, status, corsHeaders) =>
   new Response(JSON.stringify(data), {
@@ -74,6 +75,25 @@ const parseJsonBody = async (request) => {
   }
 };
 
+const ROUTE_CONFIG = {
+  '/api/otp/send': { channel: 'EMAIL', action: 'SEND' },
+  '/api/otp/verify': { channel: 'EMAIL', action: 'VERIFY' },
+  '/api/otp/mobile/send': { channel: 'MOBILE', action: 'SEND' },
+  '/api/otp/mobile/verify': { channel: 'MOBILE', action: 'VERIFY' },
+};
+
+const rateLimitedResponse = (limitResult, corsHeaders) =>
+  jsonResponse(
+    {
+      success: false,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: limitResult.retryAfterSeconds,
+      message: limitResult.message,
+    },
+    429,
+    corsHeaders
+  );
+
 export const createWorkerApp = ({
   fetchFn = fetch,
   nowFn = () => Date.now(),
@@ -89,22 +109,26 @@ export const createWorkerApp = ({
     const pathname = url.pathname;
 
     if (request.method === 'GET' && pathname === '/api/health') {
-      const missingSecrets = getMissingWorkerSecrets(env);
+      const missingSecrets = getMissingSecrets(env, [...CORE_SECRETS, ...EMAIL_SECRETS]);
+      const missingMobileSecrets = getMissingSecrets(env, MOBILE_SECRETS);
       return jsonResponse(
         {
           success: true,
           service: 'nexthire-email-otp-worker',
           projectId: env?.FIREBASE_PROJECT_ID || null,
           ready: Boolean(env?.DB) && missingSecrets.length === 0,
+          mobileReady: Boolean(env?.DB) && missingMobileSecrets.length === 0 && getMissingSecrets(env, CORE_SECRETS).length === 0,
           checks: {
             d1Bound: Boolean(env?.DB),
             brevoConfigured: Boolean(env?.BREVO_API_KEY && env?.BREVO_SENDER_EMAIL),
+            doveSmsConfigured: missingMobileSecrets.length === 0,
             hmacSecretConfigured: Boolean(env?.OTP_HMAC_SECRET),
             firebaseAdminConfigured: Boolean(
               env?.FIREBASE_PROJECT_ID && env?.FIREBASE_CLIENT_EMAIL && env?.FIREBASE_PRIVATE_KEY
             ),
           },
           missingSecrets,
+          missingMobileSecrets,
           timestamp: new Date(nowFn()).toISOString(),
         },
         200,
@@ -120,20 +144,23 @@ export const createWorkerApp = ({
       );
     }
 
-    if (
-      request.method !== 'POST' ||
-      (pathname !== '/api/otp/send' && pathname !== '/api/otp/verify')
-    ) {
+    const route = request.method === 'POST' ? ROUTE_CONFIG[pathname] : null;
+    if (!route) {
       return jsonResponse({ success: false, message: 'Not found.' }, 404, corsHeaders);
     }
 
-    const missingSecrets = getMissingWorkerSecrets(env);
+    const isMobile = route.channel === 'MOBILE';
+    const requiredSecrets = [
+      ...CORE_SECRETS,
+      ...(isMobile ? (route.action === 'SEND' ? MOBILE_SECRETS : []) : EMAIL_SECRETS),
+    ];
+    const missingSecrets = getMissingSecrets(env, requiredSecrets);
     if (missingSecrets.length > 0) {
       return jsonResponse(
         {
           success: false,
           code: 'WORKER_SECRETS_MISSING',
-          message: `Email OTP backend missing configuration (${missingSecrets.join(', ')}). Copy worker/.dev.vars.example to worker/.dev.vars and configure secrets.`,
+          message: `OTP backend missing configuration (${missingSecrets.join(', ')}). Configure secrets via Wrangler or worker/.dev.vars.`,
         },
         500,
         corsHeaders
@@ -160,7 +187,7 @@ export const createWorkerApp = ({
       );
     }
 
-    // 2. Authoritative Firebase Admin lookup: restrict OTP exclusively to email owned by this UID
+    // 2. Authoritative Firebase Admin lookup
     let authUser;
     try {
       authUser = await lookupFirebaseUserByUid(tokenUser.uid, env, { fetchFn, nowMs });
@@ -184,83 +211,81 @@ export const createWorkerApp = ({
       );
     }
 
-    if (!authUser.email) {
-      return jsonResponse(
-        {
-          success: false,
-          code: 'EMAIL_MISSING',
-          message: 'No email address is associated with this authenticated account.',
-        },
-        400,
-        corsHeaders
-      );
-    }
-
     const body = await parseJsonBody(request);
-    if (body?.email && String(body.email).trim().toLowerCase() !== authUser.email) {
-      return jsonResponse(
-        {
-          success: false,
-          code: 'EMAIL_OWNERSHIP_MISMATCH',
-          message: 'Email verification is restricted strictly to your authenticated Firebase email address.',
-        },
-        403,
-        corsHeaders
-      );
-    }
+    let targetKey;
 
-    if (authUser.emailVerified) {
-      return jsonResponse(
-        {
-          success: true,
-          alreadyVerified: true,
-          email: authUser.email,
-          uid: authUser.uid,
-          message: 'Email address is already verified.',
-        },
-        200,
-        corsHeaders
-      );
-    }
-
-    if (pathname === '/api/otp/send') {
-      // Rate limit per IP (10 sends/hour) & per UID (5 sends/15 min) to protect Brevo Free quota (300/day)
-      const ipLimit = await checkRateLimit(env.DB, `send:ip:${clientIp}`, 10, 60 * 60 * 1000, nowMs);
-      if (!ipLimit.allowed) {
+    if (isMobile) {
+      targetKey = normalizeIndianMobile(body?.mobile);
+      if (!targetKey) {
         return jsonResponse(
           {
             success: false,
-            code: 'RATE_LIMITED',
-            retryAfterSeconds: ipLimit.retryAfterSeconds,
-            message: ipLimit.message,
+            code: 'INVALID_MOBILE_NUMBER',
+            message: 'Please enter a valid 10-digit Indian mobile number.',
           },
-          429,
+          400,
           corsHeaders
         );
       }
-
-      const uidLimit = await checkRateLimit(
-        env.DB,
-        `send:uid:${authUser.uid}`,
-        5,
-        15 * 60 * 1000,
-        nowMs
-      );
-      if (!uidLimit.allowed) {
+    } else {
+      if (!authUser.email) {
         return jsonResponse(
           {
             success: false,
-            code: 'RATE_LIMITED',
-            retryAfterSeconds: uidLimit.retryAfterSeconds,
-            message: uidLimit.message,
+            code: 'EMAIL_MISSING',
+            message: 'No email address is associated with this authenticated account.',
           },
-          429,
+          400,
           corsHeaders
         );
       }
+      if (body?.email && String(body.email).trim().toLowerCase() !== authUser.email) {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'EMAIL_OWNERSHIP_MISMATCH',
+            message: 'Email verification is restricted strictly to your authenticated Firebase email address.',
+          },
+          403,
+          corsHeaders
+        );
+      }
+      if (authUser.emailVerified) {
+        return jsonResponse(
+          {
+            success: true,
+            alreadyVerified: true,
+            email: authUser.email,
+            uid: authUser.uid,
+            message: 'Email address is already verified.',
+          },
+          200,
+          corsHeaders
+        );
+      }
+      targetKey = authUser.email;
+    }
 
-      // Enforce 60-second resend cooldown
-      const cooldownSeconds = await getResendCooldownRemaining(env.DB, authUser.email, nowMs);
+    if (route.action === 'SEND') {
+      const prefix = isMobile ? 'send:mobile' : 'send';
+      const ipLimit = await checkRateLimit(env.DB, `${prefix}:ip:${clientIp}`, 10, 60 * 60 * 1000, nowMs);
+      if (!ipLimit.allowed) return rateLimitedResponse(ipLimit, corsHeaders);
+
+      const uidLimit = await checkRateLimit(env.DB, `${prefix}:uid:${authUser.uid}`, 5, 15 * 60 * 1000, nowMs);
+      if (!uidLimit.allowed) return rateLimitedResponse(uidLimit, corsHeaders);
+
+      if (isMobile) {
+        const phoneLimit = await checkRateLimit(
+          env.DB,
+          `${prefix}:phone:${targetKey}`,
+          5,
+          60 * 60 * 1000,
+          nowMs
+        );
+        if (!phoneLimit.allowed) return rateLimitedResponse(phoneLimit, corsHeaders);
+      }
+
+      const cooldownSeconds = await getResendCooldownRemaining(env.DB, targetKey, nowMs, route.channel);
       if (cooldownSeconds > 0) {
         return jsonResponse(
           {
@@ -277,7 +302,7 @@ export const createWorkerApp = ({
       const otp = generateSixDigitOtp();
       let otpHash;
       try {
-        otpHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `${authUser.uid}:${authUser.email}:${otp}`);
+        otpHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `${authUser.uid}:${targetKey}:${otp}`);
       } catch (err) {
         return jsonResponse(
           { success: false, code: 'SERVER_CONFIG_ERROR', message: err.message },
@@ -287,26 +312,30 @@ export const createWorkerApp = ({
       }
 
       const timing = await saveOtpRecord(env.DB, {
-        email: authUser.email,
+        key: targetKey,
+        target: route.channel,
         uid: authUser.uid,
         otpHash,
         nowMs,
       });
 
       try {
-        await sendOtpViaBrevo({
-          recipientEmail: authUser.email,
-          otp,
-          env,
-          fetchFn,
-        });
+        if (isMobile) {
+          await sendOtpViaDoveSms({ mobile: targetKey, otp, env, fetchFn });
+        } else {
+          await sendOtpViaBrevo({ recipientEmail: targetKey, otp, env, fetchFn });
+        }
       } catch (err) {
-        await deleteOtpRecord(env.DB, authUser.email).catch(() => {});
+        await deleteOtpRecord(env.DB, targetKey, route.channel).catch(() => {});
         return jsonResponse(
           {
             success: false,
-            code: 'EMAIL_SEND_FAILED',
-            message: err.message || 'Could not send verification email via Brevo.',
+            code: isMobile ? 'SMS_SEND_FAILED' : 'EMAIL_SEND_FAILED',
+            message:
+              err.message ||
+              (isMobile
+                ? 'Could not send verification SMS via Dove-SMS.'
+                : 'Could not send verification email via Brevo.'),
           },
           502,
           corsHeaders
@@ -316,36 +345,28 @@ export const createWorkerApp = ({
       return jsonResponse(
         {
           success: true,
-          email: authUser.email,
+          ...(isMobile ? { mobile: targetKey } : { email: targetKey }),
           expiresInSeconds: timing.expiresInSeconds,
           resendAfterSeconds: timing.resendAfterSeconds,
-          message: `A 6-digit verification code has been sent to ${authUser.email}.`,
+          message: isMobile
+            ? `A 6-digit verification code has been sent to +91 ${targetKey}.`
+            : `A 6-digit verification code has been sent to ${targetKey}.`,
         },
         200,
         corsHeaders
       );
     }
 
-    // POST /api/otp/verify
+    // VERIFY
+    const verifyPrefix = isMobile ? 'verify:mobile' : 'verify';
     const verifyIpLimit = await checkRateLimit(
       env.DB,
-      `verify:ip:${clientIp}`,
+      `${verifyPrefix}:ip:${clientIp}`,
       20,
       15 * 60 * 1000,
       nowMs
     );
-    if (!verifyIpLimit.allowed) {
-      return jsonResponse(
-        {
-          success: false,
-          code: 'RATE_LIMITED',
-          retryAfterSeconds: verifyIpLimit.retryAfterSeconds,
-          message: verifyIpLimit.message,
-        },
-        429,
-        corsHeaders
-      );
-    }
+    if (!verifyIpLimit.allowed) return rateLimitedResponse(verifyIpLimit, corsHeaders);
 
     const cleanOtp = String(body?.otp || '').trim();
     if (!/^\d{6}$/.test(cleanOtp)) {
@@ -360,7 +381,7 @@ export const createWorkerApp = ({
     try {
       candidateHash = await hmacSha256Hex(
         env.OTP_HMAC_SECRET,
-        `${authUser.uid}:${authUser.email}:${cleanOtp}`
+        `${authUser.uid}:${targetKey}:${cleanOtp}`
       );
     } catch (err) {
       return jsonResponse(
@@ -371,7 +392,8 @@ export const createWorkerApp = ({
     }
 
     const result = await verifyAndConsumeOtpRecord(env.DB, {
-      email: authUser.email,
+      key: targetKey,
+      target: route.channel,
       uid: authUser.uid,
       candidateHash,
       nowMs,
@@ -390,17 +412,17 @@ export const createWorkerApp = ({
       );
     }
 
-    // Set emailVerified = true in Firebase Auth using Service Account Admin REST API
+    // Mark Firebase Auth user verified so email_verified claim allows Firestore writes
     try {
       const updatedUser = await markFirebaseEmailVerified(authUser.uid, env, { fetchFn, nowMs });
       return jsonResponse(
         {
           success: true,
           emailVerified: updatedUser.emailVerified,
+          ...(isMobile ? { mobileVerified: true, mobile: targetKey } : { email: updatedUser.email }),
           uid: updatedUser.uid,
-          email: updatedUser.email,
           verifiedAt: new Date(nowMs).toISOString(),
-          message: 'Email verified successfully!',
+          message: isMobile ? 'Mobile number verified successfully!' : 'Email verified successfully!',
         },
         200,
         corsHeaders

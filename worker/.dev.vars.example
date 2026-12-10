@@ -6,6 +6,11 @@ BREVO_API_KEY="your_brevo_v3_api_key"
 BREVO_SENDER_EMAIL="your_verified_brevo_sender@example.com"
 BREVO_SENDER_NAME="NextHire Team"
 
+DOVE_SMS_USER="your_dovesms_username"
+DOVE_SMS_KEY="your_dovesms_api_key"
+DOVE_SMS_SENDER_ID="EXTSKL"
+DOVE_SMS_ACCUSAGE="1"
+
 OTP_HMAC_SECRET="replace_with_64_char_random_hex_secret"
 
 FIREBASE_PROJECT_ID="jobportal-1c807"

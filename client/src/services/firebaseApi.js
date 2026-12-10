@@ -283,6 +283,20 @@ const createApiError = (status, message) => {
 
 export const isValidEmail = (raw) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(raw || '').trim());
 
+export const normalizeIndianMobile = (raw) => {
+  const cleaned = String(raw || '').replace(/[\s()-]/g, '');
+  const withoutCountry = cleaned.startsWith('+91')
+    ? cleaned.slice(3)
+    : cleaned.length === 12 && cleaned.startsWith('91')
+      ? cleaned.slice(2)
+      : cleaned.length === 11 && cleaned.startsWith('0')
+        ? cleaned.slice(1)
+        : cleaned;
+  return /^[6-9]\d{9}$/.test(withoutCountry) ? withoutCountry : null;
+};
+
+export const isValidIndianMobile = (raw) => Boolean(normalizeIndianMobile(raw));
+
 export const OTP_WORKER_URL = (import.meta.env.VITE_OTP_WORKER_URL || 'http://localhost:8787').replace(
   /\/+$/,
   ''
@@ -341,17 +355,43 @@ const callOtpWorker = async (workerPath, payload = {}) => {
   } catch {
     throw createApiError(
       503,
-      `Unable to reach the Email OTP backend service (${OTP_WORKER_URL}). Ensure the Cloudflare Worker is running.`
+      `Unable to reach the OTP backend service (${OTP_WORKER_URL}). Ensure the Cloudflare Worker is running.`
     );
   }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.success === false) {
-    const err = createApiError(res.status || 500, data?.message || 'Email OTP request failed.');
-    err.data = { ...data, success: false, message: data?.message || 'Email OTP request failed.' };
+    const err = createApiError(res.status || 500, data?.message || 'OTP request failed.');
+    err.data = { ...data, success: false, message: data?.message || 'OTP request failed.' };
     throw err;
   }
   return data;
+};
+
+const reloadVerifiedFirebaseUser = async (data = {}) => {
+  // Reload Firebase Auth profile and force-refresh the ID token so email_verified=true
+  // is reflected immediately in Firebase Auth claims and Firestore Security Rules.
+  const fbUser = auth.currentUser;
+  await fbUser.reload();
+  await fbUser.getIdToken(true);
+  const refreshed = auth.currentUser;
+  const tokenResult = refreshed ? await refreshed.getIdTokenResult() : null;
+
+  if (!refreshed?.emailVerified || tokenResult?.claims?.email_verified !== true) {
+    throw createApiError(
+      500,
+      'Verification status could not be confirmed on your Firebase ID token. Please try again.'
+    );
+  }
+
+  return {
+    verified: true,
+    uid: refreshed.uid,
+    email: refreshed.email,
+    mobile: data?.mobile || null,
+    mobileVerified: Boolean(data?.mobileVerified),
+    verifiedAt: data?.verifiedAt || new Date().toISOString(),
+  };
 };
 
 export const sendEmailVerificationOtp = async () => {
@@ -379,29 +419,54 @@ export const verifyEmailVerificationOtp = async (otpCode) => {
     email: fbUser.email,
   });
 
-  // Reload Firebase Auth profile and force-refresh the ID token so email_verified=true
-  // is reflected immediately in Firebase Auth claims and Firestore Security Rules.
-  await fbUser.reload();
-  await fbUser.getIdToken(true);
-  const refreshed = auth.currentUser;
-  const tokenResult = refreshed ? await refreshed.getIdTokenResult() : null;
-
-  if (!refreshed?.emailVerified || tokenResult?.claims?.email_verified !== true) {
-    throw createApiError(
-      500,
-      'Email verification status could not be confirmed on your Firebase ID token. Please try again.'
-    );
-  }
-
-  return {
-    verified: true,
-    uid: refreshed.uid,
-    email: refreshed.email,
-    verifiedAt: data?.verifiedAt || new Date().toISOString(),
-  };
+  return reloadVerifiedFirebaseUser(data);
 };
 
-export const startEmailPasswordRegistration = async ({ role, fullName, email, password, companyName }) => {
+export const sendMobileVerificationOtp = async (mobile) => {
+  ensureConfigured();
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw createApiError(401, 'Please complete registration details first.');
+  }
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  return callOtpWorker('/api/otp/mobile/send', { mobile: normalizedMobile });
+};
+
+export const verifyMobileVerificationOtp = async (mobile, otpCode) => {
+  ensureConfigured();
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw createApiError(401, 'Authenticated registration session is required to verify your OTP.');
+  }
+  const normalizedMobile = normalizeIndianMobile(mobile);
+  if (!normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
+  }
+  const cleanOtp = String(otpCode || '').trim();
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    throw createApiError(400, 'Wrong OTP! Please enter a valid 6-digit verification code.');
+  }
+
+  const data = await callOtpWorker('/api/otp/mobile/verify', {
+    mobile: normalizedMobile,
+    otp: cleanOtp,
+  });
+
+  return reloadVerifiedFirebaseUser(data);
+};
+
+export const startEmailPasswordRegistration = async ({
+  role,
+  fullName,
+  email,
+  password,
+  companyName,
+  mobile,
+  otpChannel = 'MOBILE',
+}) => {
   ensureConfigured();
   if (!['SEEKER', 'EMPLOYER'].includes(role)) {
     throw createApiError(
@@ -411,12 +476,16 @@ export const startEmailPasswordRegistration = async ({ role, fullName, email, pa
   }
   const cleanFullName = String(fullName || '').trim();
   const cleanEmail = String(email || '').trim().toLowerCase();
+  const normalizedMobile = mobile ? normalizeIndianMobile(mobile) : null;
 
   if (!cleanFullName || !cleanEmail || !password) {
     throw createApiError(400, 'Full name, email address, and password are required.');
   }
   if (!isValidEmail(cleanEmail)) {
     throw createApiError(400, 'Please enter a valid email address.');
+  }
+  if (otpChannel === 'MOBILE' && !normalizedMobile) {
+    throw createApiError(400, 'Please enter a valid 10-digit Indian mobile number.');
   }
   if (String(password).length < 6) {
     throw createApiError(400, 'Password must be at least 6 characters long.');
@@ -457,11 +526,17 @@ export const startEmailPasswordRegistration = async ({ role, fullName, email, pa
 
   await updateProfile(fbUser, { displayName: cleanFullName }).catch(() => {});
 
-  const otpRes = await sendEmailVerificationOtp();
+  const otpRes =
+    otpChannel === 'MOBILE'
+      ? await sendMobileVerificationOtp(normalizedMobile)
+      : await sendEmailVerificationOtp();
+
   return {
     otpSent: true,
+    otpChannel,
     alreadyVerified: Boolean(otpRes.alreadyVerified),
     email: cleanEmail,
+    mobile: normalizedMobile,
     resendAfterSeconds: otpRes.resendAfterSeconds || 60,
     expiresInSeconds: otpRes.expiresInSeconds || 300,
     message: otpRes.message,
@@ -960,6 +1035,9 @@ async function executeFirebaseRequest(endpoint, options = {}) {
       role,
       fullName,
       email,
+      mobile,
+      phone,
+      mobileVerified,
       companyName,
       industry,
       companySize,
@@ -974,6 +1052,7 @@ async function executeFirebaseRequest(endpoint, options = {}) {
 
     const cleanFullName = String(fullName || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
+    const normalizedMobile = normalizeIndianMobile(mobile || phone);
 
     if (!cleanFullName || !cleanEmail) {
       throw createApiError(400, 'Full name and email address are required.');
@@ -997,7 +1076,7 @@ async function executeFirebaseRequest(endpoint, options = {}) {
     if (!fbUser.emailVerified || tokenResult?.claims?.email_verified !== true) {
       throw createApiError(
         403,
-        'Email is not verified yet. Please verify the 6-digit OTP sent to your email address.'
+        'Account verification is incomplete. Please verify your 6-digit OTP.'
       );
     }
 
@@ -1014,17 +1093,22 @@ async function executeFirebaseRequest(endpoint, options = {}) {
     await updateProfile(fbUser, { displayName: cleanFullName }).catch(() => {});
 
     const nowIso = new Date().toISOString();
+    const isMobileVerified = Boolean(mobileVerified && normalizedMobile);
 
     const userPayload = {
       id: fbUser.uid,
       uid: fbUser.uid,
       profileId: fbUser.uid,
       email: cleanEmail,
+      phone: normalizedMobile || '',
+      mobile: normalizedMobile || '',
       fullName: cleanFullName,
       role,
       isVerified: true,
       emailVerified: true,
       emailVerifiedAt: nowIso,
+      mobileVerified: isMobileVerified,
+      mobileVerifiedAt: isMobileVerified ? nowIso : null,
       requireEmailVerification: true,
       isActive: true,
       authProvider: 'FIREBASE_EMAIL_PASSWORD',
@@ -1042,6 +1126,9 @@ async function executeFirebaseRequest(endpoint, options = {}) {
           userId: fbUser.uid,
           fullName: userPayload.fullName,
           email: userPayload.email,
+          phone: userPayload.phone,
+          mobile: userPayload.mobile,
+          mobileVerified: isMobileVerified,
           emailVerified: true,
           emailVerifiedAt: nowIso,
           headline: '',
@@ -1076,6 +1163,9 @@ async function executeFirebaseRequest(endpoint, options = {}) {
           emailVerifiedAt: nowIso,
           companyName: companyName.trim(),
           businessEmail: userPayload.email,
+          phone: userPayload.phone,
+          mobile: userPayload.mobile,
+          mobileVerified: isMobileVerified,
           industry: industry || 'Technology & Engineering',
           companySize: companySize || '11-50 employees',
           city: '',

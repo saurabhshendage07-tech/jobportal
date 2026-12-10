@@ -8,7 +8,12 @@ import { resetFirebaseAdminCacheForTesting } from '../src/firebaseAdmin.js';
 class MockD1Database {
   constructor() {
     this.emailOtps = new Map();
+    this.mobileOtps = new Map();
     this.rateLimits = new Map();
+  }
+
+  _storeFor(q) {
+    return q.includes('mobile_otps') ? this.mobileOtps : this.emailOtps;
   }
 
   prepare(sql) {
@@ -24,12 +29,12 @@ class MockD1Database {
         if (q.startsWith('SELECT count, window_reset_at FROM rate_limits')) {
           return db.rateLimits.get(this._params[0]) || null;
         }
-        if (q.startsWith('SELECT expires_at, resend_available_at FROM email_otps')) {
-          const row = db.emailOtps.get(this._params[0]);
+        if (q.startsWith('SELECT expires_at, resend_available_at FROM')) {
+          const row = db._storeFor(q).get(this._params[0]);
           return row ? { expires_at: row.expires_at, resend_available_at: row.resend_available_at } : null;
         }
-        if (q.startsWith('SELECT email, uid, otp_hash, expires_at, attempts FROM email_otps')) {
-          return db.emailOtps.get(this._params[0]) || null;
+        if (/^SELECT (email|phone), uid, otp_hash, expires_at, attempts FROM /.test(q)) {
+          return db._storeFor(q).get(this._params[0]) || null;
         }
         throw new Error(`Unsupported first() query in mock D1: ${q}`);
       },
@@ -46,10 +51,11 @@ class MockD1Database {
           if (row) row.count += 1;
           return { success: true };
         }
-        if (q.startsWith('INSERT INTO email_otps')) {
-          const [email, uid, otpHash, expiresAt, resendAvailableAt, createdAt, updatedAt] = this._params;
-          db.emailOtps.set(email, {
-            email,
+        if (q.startsWith('INSERT INTO email_otps') || q.startsWith('INSERT INTO mobile_otps')) {
+          const [keyVal, uid, otpHash, expiresAt, resendAvailableAt, createdAt, updatedAt] = this._params;
+          const isMobile = q.includes('mobile_otps');
+          db._storeFor(q).set(keyVal, {
+            ...(isMobile ? { phone: keyVal } : { email: keyVal }),
             uid,
             otp_hash: otpHash,
             expires_at: expiresAt,
@@ -60,20 +66,21 @@ class MockD1Database {
           });
           return { success: true };
         }
-        if (q.startsWith('DELETE FROM email_otps WHERE expires_at <=')) {
+        if (q.includes('WHERE expires_at <=')) {
           const [nowMs] = this._params;
-          for (const [k, v] of db.emailOtps.entries()) {
-            if (v.expires_at <= nowMs) db.emailOtps.delete(k);
+          const store = db._storeFor(q);
+          for (const [k, v] of store.entries()) {
+            if (v.expires_at <= nowMs) store.delete(k);
           }
           return { success: true };
         }
-        if (q.startsWith('DELETE FROM email_otps WHERE email =')) {
-          db.emailOtps.delete(this._params[0]);
+        if (q.startsWith('DELETE FROM email_otps WHERE email =') || q.startsWith('DELETE FROM mobile_otps WHERE phone =')) {
+          db._storeFor(q).delete(this._params[0]);
           return { success: true };
         }
-        if (q.startsWith('UPDATE email_otps SET attempts =')) {
-          const [attempts, updatedAt, email] = this._params;
-          const row = db.emailOtps.get(email);
+        if (q.startsWith('UPDATE email_otps SET attempts =') || q.startsWith('UPDATE mobile_otps SET attempts =')) {
+          const [attempts, updatedAt, keyVal] = this._params;
+          const row = db._storeFor(q).get(keyVal);
           if (row) {
             row.attempts = attempts;
             row.updated_at = updatedAt;
@@ -146,6 +153,8 @@ async function runTests() {
   let currentNowMs = 1_796_640_000_000;
   let firebaseEmailVerifiedState = false;
   let lastSentOtp = null;
+  let lastMobileOtp = null;
+  let lastDoveSmsUrl = null;
   let lastBrevoRequest = null;
   let lastAdminUpdateCall = null;
 
@@ -195,6 +204,16 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
       });
     }
+    if (u.startsWith('https://mobicomm.dove-sms.com/submitsms.jsp')) {
+      lastDoveSmsUrl = new URL(u);
+      assert.equal(lastDoveSmsUrl.searchParams.get('user'), 'test-dove-user');
+      assert.equal(lastDoveSmsUrl.searchParams.get('key'), 'test-dove-key');
+      assert.equal(lastDoveSmsUrl.searchParams.get('senderid'), 'EXTSKL');
+      const smsMsg = lastDoveSmsUrl.searchParams.get('message') || '';
+      const match = /\b(\d{6})\b/.exec(smsMsg);
+      lastMobileOtp = match ? match[1] : null;
+      return new Response('sent success id=998877', { status: 200 });
+    }
     throw new Error(`Unexpected fetch URL: ${u}`);
   };
 
@@ -208,6 +227,10 @@ async function runTests() {
     BREVO_API_KEY: 'test-brevo-key',
     BREVO_SENDER_EMAIL: 'noreply@nexthire.local',
     BREVO_SENDER_NAME: 'NextHire Team',
+    DOVE_SMS_USER: 'test-dove-user',
+    DOVE_SMS_KEY: 'test-dove-key',
+    DOVE_SMS_SENDER_ID: 'EXTSKL',
+    DOVE_SMS_ACCUSAGE: '1',
     ALLOWED_ORIGINS: 'http://localhost:5173',
   };
 
@@ -348,6 +371,51 @@ async function runTests() {
   assert.deepEqual(lastAdminUpdateCall, { localId: uid, emailVerified: true });
   assert.equal(db.emailOtps.has(email), false);
   console.log('PASS 6: Successful OTP verification calls Admin REST accounts:update and clears OTP');
+
+  // 7. Mobile SMS OTP flow: send, Wrong OTP message, and verify
+  const mobile = '9876543210';
+  const mobileSendRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/send', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile }),
+    }),
+    env
+  );
+  const mobileSendJson = await mobileSendRes.json();
+  assert.equal(mobileSendRes.status, 200);
+  assert.equal(mobileSendJson.mobile, mobile);
+  assert.equal(lastDoveSmsUrl.searchParams.get('mobile'), `+91${mobile}`);
+  assert.match(lastMobileOtp, /^\d{6}$/);
+
+  const wrongMobileOtp = lastMobileOtp === '111111' ? '222222' : '111111';
+  const wrongMobileRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/verify', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, otp: wrongMobileOtp }),
+    }),
+    env
+  );
+  const wrongMobileJson = await wrongMobileRes.json();
+  assert.equal(wrongMobileRes.status, 401);
+  assert.match(wrongMobileJson.message, /Wrong OTP/);
+  assert.equal(wrongMobileJson.remainingAttempts, 4);
+
+  const okMobileRes = await worker.fetch(
+    new Request('http://localhost:8787/api/otp/mobile/verify', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${freshToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, otp: lastMobileOtp }),
+    }),
+    env
+  );
+  const okMobileJson = await okMobileRes.json();
+  assert.equal(okMobileRes.status, 200);
+  assert.equal(okMobileJson.mobileVerified, true);
+  assert.equal(okMobileJson.mobile, mobile);
+  assert.equal(db.mobileOtps.has(mobile), false);
+  console.log('PASS 7: Mobile SMS OTP sends via Dove-SMS, returns Wrong OTP on mismatch, and verifies');
 
   console.log('ALL_WORKER_TESTS_PASSED');
 }

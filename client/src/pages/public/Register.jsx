@@ -4,7 +4,7 @@ import Navbar from '../../components/common/Navbar';
 import Footer from '../../components/common/Footer';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { isValidEmail } from '../../services/firebaseApi';
+import { isValidEmail, normalizeIndianMobile } from '../../services/firebaseApi';
 
 const ROLE_OPTIONS = [
   { value: 'SEEKER', label: 'Seeker', icon: 'bi-person' },
@@ -23,6 +23,7 @@ const Register = () => {
   const [searchParams] = useSearchParams();
   const [role, setRole] = useState(() => resolveRoleFromParams(searchParams));
   const [fullName, setFullName] = useState('');
+  const [mobile, setMobile] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -33,12 +34,13 @@ const Register = () => {
   // Step state: 'DETAILS' | 'OTP'
   const [step, setStep] = useState('DETAILS');
   const [otpCode, setOtpCode] = useState('');
+  const [otpError, setOtpError] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [statusBanner, setStatusBanner] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
 
-  const { beginRegistration, sendOtp, verifyOtp, register } = useAuth();
+  const { beginRegistration, sendMobileOtp, verifyMobileOtp, register } = useAuth();
   const { success, error, info } = useToast();
   const navigate = useNavigate();
   const rawRedirect = searchParams.get('redirect');
@@ -58,12 +60,15 @@ const Register = () => {
   }, [cooldown]);
 
   const cleanEmail = email.trim().toLowerCase();
+  const normalizedMobile = normalizeIndianMobile(mobile);
   const emailValid = isValidEmail(cleanEmail);
+  const mobileValid = Boolean(normalizedMobile);
   const passwordValid = password.length >= 6;
   const passwordsMatch = password.length > 0 && password === confirmPassword;
 
   const detailsValid =
     Boolean(fullName.trim()) &&
+    mobileValid &&
     emailValid &&
     passwordValid &&
     passwordsMatch &&
@@ -75,6 +80,10 @@ const Register = () => {
 
     if (!fullName.trim()) {
       error('Please enter your full name.');
+      return;
+    }
+    if (!mobileValid) {
+      error('Please enter a valid 10-digit Indian mobile number.');
       return;
     }
     if (role === 'EMPLOYER' && !companyName.trim()) {
@@ -99,9 +108,11 @@ const Register = () => {
       const res = await beginRegistration({
         role,
         fullName: fullName.trim(),
+        mobile: normalizedMobile,
         email: cleanEmail,
         password,
         companyName: role === 'EMPLOYER' ? companyName.trim() : undefined,
+        otpChannel: 'MOBILE',
       });
 
       if (res.alreadyVerified) {
@@ -109,6 +120,8 @@ const Register = () => {
           role,
           fullName: fullName.trim(),
           email: cleanEmail,
+          mobile: normalizedMobile,
+          mobileVerified: true,
           companyName: role === 'EMPLOYER' ? companyName.trim() : undefined,
           industry: role === 'EMPLOYER' ? industry : undefined,
           companySize: role === 'EMPLOYER' ? companySize : undefined,
@@ -120,16 +133,18 @@ const Register = () => {
 
       setStep('OTP');
       setOtpCode('');
+      setOtpError('');
       setCooldown(res.resendAfterSeconds || RESEND_COOLDOWN_SECONDS);
       setStatusBanner({
         type: 'info',
-        text: `We sent a 6-digit verification code to ${cleanEmail}. It expires in 5 minutes.`,
+        text: `We sent a 6-digit SMS OTP to +91 ${normalizedMobile}. It expires in 5 minutes.`,
       });
-      info(`6-digit OTP sent to ${cleanEmail}.`);
+      info(`6-digit Mobile OTP sent to +91 ${normalizedMobile}.`);
     } catch (err) {
       const msg = err.data?.message || err.message || 'Could not start registration.';
       if (err.data?.code === 'RESEND_COOLDOWN' && err.data?.retryAfterSeconds) {
         setStep('OTP');
+        setOtpError('');
         setCooldown(err.data.retryAfterSeconds);
         setStatusBanner({ type: 'warning', text: msg });
         return;
@@ -145,20 +160,18 @@ const Register = () => {
     if (cooldown > 0 || resending) return;
     setResending(true);
     setStatusBanner(null);
+    setOtpError('');
     try {
-      const res = await sendOtp();
-      if (res.alreadyVerified) {
-        setStatusBanner({ type: 'success', text: 'Email is already verified. Completing registration...' });
-        return;
-      }
+      const res = await sendMobileOtp(normalizedMobile);
       setCooldown(res.resendAfterSeconds || RESEND_COOLDOWN_SECONDS);
+      setOtpCode('');
       setStatusBanner({
         type: 'info',
-        text: `A new 6-digit verification code has been sent to ${cleanEmail}. Valid for 5 minutes.`,
+        text: `A new 6-digit SMS OTP has been sent to +91 ${normalizedMobile}. Valid for 5 minutes.`,
       });
-      info('New verification code sent.');
+      info('New verification SMS sent.');
     } catch (err) {
-      const msg = err.data?.message || err.message || 'Failed to resend OTP.';
+      const msg = err.data?.message || err.message || 'Failed to resend Mobile OTP.';
       if (err.data?.retryAfterSeconds) {
         setCooldown(err.data.retryAfterSeconds);
       }
@@ -171,30 +184,41 @@ const Register = () => {
 
   const handleVerifyOtpAndComplete = async (e) => {
     e.preventDefault();
+    setOtpError('');
     if (!/^\d{6}$/.test(otpCode.trim())) {
-      error('Please enter the 6-digit OTP sent to your email.');
+      const msg = 'Wrong OTP! Please enter the valid 6-digit code sent to your mobile number.';
+      setOtpError(msg);
+      setStatusBanner({ type: 'danger', text: msg });
+      error(msg);
       return;
     }
 
     setSubmitting(true);
     setStatusBanner(null);
     try {
-      await verifyOtp(otpCode.trim());
+      await verifyMobileOtp(normalizedMobile, otpCode.trim());
       const user = await register({
         role,
         fullName: fullName.trim(),
         email: cleanEmail,
+        mobile: normalizedMobile,
+        mobileVerified: true,
         companyName: role === 'EMPLOYER' ? companyName.trim() : undefined,
         industry: role === 'EMPLOYER' ? industry : undefined,
         companySize: role === 'EMPLOYER' ? companySize : undefined,
       });
 
-      success(`Email verified! Welcome to NextHire, ${user.fullName}.`);
+      success(`Mobile verified! Welcome to NextHire, ${user.fullName}.`);
       navigate(safeRedirect || (user.role === 'EMPLOYER' ? '/employer' : '/seeker'));
     } catch (err) {
-      const msg = err.data?.message || err.message || 'OTP verification failed.';
-      setStatusBanner({ type: 'danger', text: msg });
-      error(msg);
+      const rawMsg = err.data?.message || err.message || 'Wrong OTP! Please try again.';
+      const displayMsg =
+        err.data?.code === 'OTP_INVALID' && !rawMsg.toLowerCase().includes('wrong otp')
+          ? `Wrong OTP! ${rawMsg}`
+          : rawMsg;
+      setOtpError(displayMsg);
+      setStatusBanner({ type: 'danger', text: displayMsg });
+      error(displayMsg);
     } finally {
       setSubmitting(false);
     }
@@ -215,12 +239,12 @@ const Register = () => {
                 N
               </div>
               <h4 className="fw-bold mb-1">
-                {step === 'OTP' ? 'Verify Your Email' : 'Create Your Account'}
+                {step === 'OTP' ? 'Verify Your Mobile Number' : 'Create Your Account'}
               </h4>
               <p className="text-muted small mb-3">
                 {step === 'OTP'
-                  ? `Enter the 6-digit verification code sent to ${cleanEmail}`
-                  : 'Register using your Email & Password with 6-digit Email OTP verification'}
+                  ? `Enter the 6-digit SMS verification code sent to +91 ${normalizedMobile}`
+                  : 'Register with your Mobile Number & 6-digit SMS OTP verification'}
               </p>
 
               {step === 'DETAILS' && (
@@ -266,6 +290,33 @@ const Register = () => {
                       autoFocus
                     />
                   </div>
+                </div>
+
+                <div className="mb-3">
+                  <label className="form-label small fw-semibold">Mobile Number *</label>
+                  <div className="input-group">
+                    <span className="input-group-text bg-light border-end-0 text-muted fw-semibold">
+                      +91
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      className="form-control border-start-0"
+                      placeholder="10-digit mobile number"
+                      value={mobile}
+                      onChange={(e) => {
+                        setMobile(e.target.value.replace(/\D/g, '').slice(0, 10));
+                        setStatusBanner(null);
+                      }}
+                      required
+                    />
+                  </div>
+                  {!mobileValid && mobile.length > 0 && (
+                    <small className="text-danger d-block mt-1">
+                      Please enter a valid 10-digit Indian mobile number (starting with 6-9).
+                    </small>
+                  )}
                 </div>
 
                 {role === 'EMPLOYER' && (
@@ -404,8 +455,8 @@ const Register = () => {
                     </>
                   ) : (
                     <>
-                      <i className="bi bi-envelope-check me-2"></i>
-                      {role === 'EMPLOYER' ? 'Continue as Job Poster & Send OTP' : 'Continue & Send Email OTP'}
+                      <i className="bi bi-phone me-2"></i>
+                      {role === 'EMPLOYER' ? 'Continue as Job Poster & Send Mobile OTP' : 'Continue & Send Mobile OTP'}
                     </>
                   )}
                 </button>
@@ -414,7 +465,7 @@ const Register = () => {
               <form onSubmit={handleVerifyOtpAndComplete} noValidate>
                 <div className="mb-3">
                   <div className="d-flex justify-content-between align-items-center mb-1">
-                    <label className="form-label small fw-semibold mb-0">6-Digit Email Verification Code *</label>
+                    <label className="form-label small fw-semibold mb-0">6-Digit Mobile SMS OTP *</label>
                     <button
                       type="button"
                       className="btn btn-link btn-sm p-0 text-decoration-none"
@@ -432,17 +483,27 @@ const Register = () => {
                     type="text"
                     inputMode="numeric"
                     maxLength={6}
-                    className="form-control form-control-lg font-monospace fw-bold text-center"
+                    className={`form-control form-control-lg font-monospace fw-bold text-center ${otpError ? 'is-invalid' : ''}`}
                     style={{ letterSpacing: '8px' }}
                     placeholder="000000"
                     value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    onChange={(e) => {
+                      setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (otpError) setOtpError('');
+                    }}
                     autoFocus
                     required
                   />
-                  <small className="text-muted d-block mt-1">
-                    Valid for 5 minutes. Maximum 5 incorrect attempts allowed.
-                  </small>
+                  {otpError ? (
+                    <small className="text-danger fw-semibold d-block mt-1">
+                      <i className="bi bi-exclamation-triangle-fill me-1"></i>
+                      {otpError}
+                    </small>
+                  ) : (
+                    <small className="text-muted d-block mt-1">
+                      Valid for 5 minutes. Maximum 5 incorrect attempts allowed.
+                    </small>
+                  )}
                 </div>
 
                 {statusBanner && (
@@ -474,6 +535,7 @@ const Register = () => {
                   onClick={() => {
                     setStep('DETAILS');
                     setOtpCode('');
+                    setOtpError('');
                     setStatusBanner(null);
                   }}
                 >

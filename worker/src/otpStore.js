@@ -4,6 +4,13 @@ export const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 export const RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const MAX_OTP_ATTEMPTS = 5;
 
+const TARGET_CONFIG = {
+  EMAIL: { table: 'email_otps', keyCol: 'email' },
+  MOBILE: { table: 'mobile_otps', keyCol: 'phone' },
+};
+
+const resolveTarget = (target = 'EMAIL') => TARGET_CONFIG[target] || TARGET_CONFIG.EMAIL;
+
 export const checkRateLimit = async (db, bucketKey, maxCount, windowMs, nowMs = Date.now()) => {
   const existing = await db
     .prepare('SELECT count, window_reset_at FROM rate_limits WHERE bucket_key = ?')
@@ -37,10 +44,11 @@ export const checkRateLimit = async (db, bucketKey, maxCount, windowMs, nowMs = 
   return { allowed: true, remaining: Math.max(0, maxCount - (existing.count + 1)) };
 };
 
-export const getResendCooldownRemaining = async (db, email, nowMs = Date.now()) => {
+export const getResendCooldownRemaining = async (db, key, nowMs = Date.now(), target = 'EMAIL') => {
+  const { table, keyCol } = resolveTarget(target);
   const existing = await db
-    .prepare('SELECT expires_at, resend_available_at FROM email_otps WHERE email = ?')
-    .bind(email)
+    .prepare(`SELECT expires_at, resend_available_at FROM ${table} WHERE ${keyCol} = ?`)
+    .bind(key)
     .first();
 
   if (existing && existing.expires_at > nowMs && existing.resend_available_at > nowMs) {
@@ -49,15 +57,17 @@ export const getResendCooldownRemaining = async (db, email, nowMs = Date.now()) 
   return 0;
 };
 
-export const saveOtpRecord = async (db, { email, uid, otpHash, nowMs = Date.now() }) => {
+export const saveOtpRecord = async (db, { email, key, target = 'EMAIL', uid, otpHash, nowMs = Date.now() }) => {
+  const { table, keyCol } = resolveTarget(target);
+  const recordKey = key ?? email;
   const expiresAt = nowMs + OTP_EXPIRY_MS;
   const resendAvailableAt = nowMs + RESEND_COOLDOWN_MS;
 
   await db
     .prepare(
-      `INSERT INTO email_otps (email, uid, otp_hash, expires_at, resend_available_at, attempts, created_at, updated_at)
+      `INSERT INTO ${table} (${keyCol}, uid, otp_hash, expires_at, resend_available_at, attempts, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-       ON CONFLICT(email) DO UPDATE SET
+       ON CONFLICT(${keyCol}) DO UPDATE SET
          uid = excluded.uid,
          otp_hash = excluded.otp_hash,
          expires_at = excluded.expires_at,
@@ -65,11 +75,11 @@ export const saveOtpRecord = async (db, { email, uid, otpHash, nowMs = Date.now(
          attempts = 0,
          updated_at = excluded.updated_at`
     )
-    .bind(email, uid, otpHash, expiresAt, resendAvailableAt, nowMs, nowMs)
+    .bind(recordKey, uid, otpHash, expiresAt, resendAvailableAt, nowMs, nowMs)
     .run();
 
   // Opportunistic expired record cleanup
-  await db.prepare('DELETE FROM email_otps WHERE expires_at <= ?').bind(nowMs).run();
+  await db.prepare(`DELETE FROM ${table} WHERE expires_at <= ?`).bind(nowMs).run();
 
   return {
     expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
@@ -77,17 +87,21 @@ export const saveOtpRecord = async (db, { email, uid, otpHash, nowMs = Date.now(
   };
 };
 
-export const deleteOtpRecord = async (db, email) => {
-  await db.prepare('DELETE FROM email_otps WHERE email = ?').bind(email).run();
+export const deleteOtpRecord = async (db, key, target = 'EMAIL') => {
+  const { table, keyCol } = resolveTarget(target);
+  await db.prepare(`DELETE FROM ${table} WHERE ${keyCol} = ?`).bind(key).run();
 };
 
 export const verifyAndConsumeOtpRecord = async (
   db,
-  { email, uid, candidateHash, nowMs = Date.now() }
+  { email, key, target = 'EMAIL', uid, candidateHash, nowMs = Date.now() }
 ) => {
+  const { table, keyCol } = resolveTarget(target);
+  const recordKey = key ?? email;
+
   const entry = await db
-    .prepare('SELECT email, uid, otp_hash, expires_at, attempts FROM email_otps WHERE email = ?')
-    .bind(email)
+    .prepare(`SELECT ${keyCol}, uid, otp_hash, expires_at, attempts FROM ${table} WHERE ${keyCol} = ?`)
+    .bind(recordKey)
     .first();
 
   if (!entry) {
@@ -109,7 +123,7 @@ export const verifyAndConsumeOtpRecord = async (
   }
 
   if (entry.expires_at <= nowMs) {
-    await deleteOtpRecord(db, email);
+    await deleteOtpRecord(db, recordKey, target);
     return {
       ok: false,
       status: 400,
@@ -119,12 +133,12 @@ export const verifyAndConsumeOtpRecord = async (
   }
 
   if (entry.attempts >= MAX_OTP_ATTEMPTS) {
-    await deleteOtpRecord(db, email);
+    await deleteOtpRecord(db, recordKey, target);
     return {
       ok: false,
       status: 429,
       code: 'OTP_MAX_ATTEMPTS',
-      message: 'Maximum incorrect attempts (5) reached. Please request a new verification code.',
+      message: 'Wrong OTP! Maximum 5 attempts reached — please request a new verification code.',
     };
   }
 
@@ -133,19 +147,19 @@ export const verifyAndConsumeOtpRecord = async (
     const nextAttempts = entry.attempts + 1;
     const remainingAttempts = MAX_OTP_ATTEMPTS - nextAttempts;
     if (remainingAttempts <= 0) {
-      await deleteOtpRecord(db, email);
+      await deleteOtpRecord(db, recordKey, target);
       return {
         ok: false,
         status: 429,
         code: 'OTP_MAX_ATTEMPTS',
         remainingAttempts: 0,
-        message: 'Incorrect code. Maximum 5 attempts reached — please request a new verification code.',
+        message: 'Wrong OTP! Maximum 5 attempts reached — please request a new verification code.',
       };
     }
 
     await db
-      .prepare('UPDATE email_otps SET attempts = ?, updated_at = ? WHERE email = ?')
-      .bind(nextAttempts, nowMs, email)
+      .prepare(`UPDATE ${table} SET attempts = ?, updated_at = ? WHERE ${keyCol} = ?`)
+      .bind(nextAttempts, nowMs, recordKey)
       .run();
 
     return {
@@ -153,10 +167,10 @@ export const verifyAndConsumeOtpRecord = async (
       status: 401,
       code: 'OTP_INVALID',
       remainingAttempts,
-      message: `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`,
+      message: `Wrong OTP! ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`,
     };
   }
 
-  await deleteOtpRecord(db, email);
+  await deleteOtpRecord(db, recordKey, target);
   return { ok: true };
 };

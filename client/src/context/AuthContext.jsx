@@ -4,6 +4,8 @@ import {
   startEmailPasswordRegistration,
   sendEmailVerificationOtp,
   verifyEmailVerificationOtp,
+  sendMobileVerificationOtp,
+  verifyMobileVerificationOtp,
 } from '../services/firebaseApi';
 
 const AuthContext = createContext(null);
@@ -57,6 +59,14 @@ export const AuthProvider = ({ children }) => {
     return verifyEmailVerificationOtp(otpCode);
   };
 
+  const sendMobileOtp = async (mobile) => {
+    return sendMobileVerificationOtp(mobile);
+  };
+
+  const verifyMobileOtp = async (mobile, otpCode) => {
+    return verifyMobileVerificationOtp(mobile, otpCode);
+  };
+
   const completeOtpLogin = async () => {
     const data = await api.post('/auth/complete-otp-login', {});
     if (data.success && data.token) {
@@ -99,6 +109,8 @@ export const AuthProvider = ({ children }) => {
         beginRegistration,
         sendOtp,
         verifyOtp,
+        sendMobileOtp,
+        verifyMobileOtp,
         completeOtpLogin,
         register,
         logout,
